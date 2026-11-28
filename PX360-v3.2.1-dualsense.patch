@@ -56,8 +56,8 @@
    // Controller.
 -  int vibration = 1;
 -  int rumble_strength = 3;         // 25%, 50%, 75%, 100%.
-+  static constexpr int kDefaultMenuRumbleLevel = 0;  // 2.5%.
-+  static constexpr int kDefaultGameRumbleLevel = 1;  // 5%.
++  static constexpr int kDefaultMenuRumbleLevel = 1;  // 1.5%.
++  static constexpr int kDefaultGameRumbleLevel = 2;  // 2.5%.
 +  int menu_vibration = 1;
 +  int menu_rumble_strength = kDefaultMenuRumbleLevel;
 +  int game_vibration = 1;
@@ -65,8 +65,8 @@
 +  uint8_t MenuRumbleHalfPercent() const { return RumbleHalfPercent(menu_rumble_strength); }
 +  uint8_t GameRumbleHalfPercent() const { return RumbleHalfPercent(game_rumble_strength); }
 +  static uint8_t RumbleHalfPercent(int level) {
-+    constexpr uint8_t levels[] = {5, 10, 20, 50, 100, 150, 200};
-+    return levels[std::clamp(level, 0, 6)];
++    constexpr uint8_t levels[] = {2, 3, 5, 10, 20, 50, 100, 150, 200};
++    return levels[std::clamp(level, 0, 8)];
 +  }
    int deadzone_left = 0, deadzone_right = 0;  // In steps of 5%.
    int trigger_deadzone = 1;        // 0%, 5%, 10%, 15%, 20%.
@@ -351,7 +351,7 @@
    using S = Settings;
    using W = OptionWhen;
    static const std::vector<const char*> off_on = {"Desligado", "Ligado"};
-+  static const std::vector<const char*> rumble_levels = {"2.5%", "5%", "10%", "25%", "50%", "75%", "100%"};
++  static const std::vector<const char*> rumble_levels = {"1%", "1.5%", "2.5%", "5%", "10%", "25%", "50%", "75%", "100%"};
    static const std::vector<const char*> dead = {"0%", "5%", "10%", "15%", "20%", "25%"};
    static const std::vector<Option> options = {
        {"image_filter", &S::image_filter, 0, W::live, 0, true, "Filtro de imagem",
@@ -362,7 +362,7 @@
 -      {"vibration", &S::vibration, 3, W::live, 1, true, "Vibração",
 +      {"menu_vibration", &S::menu_vibration, 3, W::live, 1, false, "Vibração dos menus",
 +       "Retorno tátil ao navegar nos menus do PX360.", {"Desligada", "Ligada"}},
-+      {"menu_rumble_level", &S::menu_rumble_strength, 3, W::live, S::kDefaultMenuRumbleLevel, false, "Intensidade da vibração dos menus",
++      {"menu_vibration_strength", &S::menu_rumble_strength, 3, W::live, S::kDefaultMenuRumbleLevel, false, "Intensidade da vibração dos menus",
 +       "Ajusta a intensidade dos pulsos táteis nos menus do PX360.",
 +       rumble_levels},
 +      {"vibration", &S::game_vibration, 3, W::live, 1, true, "Vibração nos jogos",
@@ -370,13 +370,13 @@
 -      {"rumble_strength", &S::rumble_strength, 3, W::live, 3, true, "Intensidade da vibração",
 -       "Ajusta a força dos motores de vibração do DualSense sem desligar o retorno tátil.",
 -       {"25%", "50%", "75%", "100%"}},
-+      {"game_rumble_level", &S::game_rumble_strength, 3, W::live, S::kDefaultGameRumbleLevel, true, "Intensidade da vibração nos jogos",
++      {"game_vibration_strength", &S::game_rumble_strength, 3, W::live, S::kDefaultGameRumbleLevel, true, "Intensidade da vibração nos jogos",
 +       "Ajusta a intensidade da vibração solicitada pelo jogo.",
 +       rumble_levels},
        {"deadzone_left", &S::deadzone_left, 3, W::live, 0, true, "Zona morta do analógico esquerdo",
         "Ignora movimentos pequenos do analógico. Aumente se o personagem anda sozinho.", dead},
        {"deadzone_right", &S::deadzone_right, 3, W::live, 0, true, "Zona morta do analógico direito",
-@@ -380,8 +386,16 @@
+@@ -380,8 +386,20 @@
    for (const auto& option : Options()) if (key == option.key) return &option;
    return nullptr;
  }
@@ -387,29 +387,34 @@
 +  if (old != values.end() && old->second >= 0 && old->second <= legacy_max)
 +    values.try_emplace(key, old->second + offset);
 +}
++void MigrateGameRumbleLevel(std::map<std::string, int>& values) {
++  MigrateRumbleLevel(values, "game_vibration_strength", "game_rumble_level", 6, 2);
++  MigrateRumbleLevel(values, "game_vibration_strength", "rumble_strength", 3, 5);
++}
  // Keeps what the table knows, inside its range.
 -GameOverrides Checked(const std::map<std::string, int>& values) {
 +GameOverrides Checked(std::map<std::string, int> values) {
-+  MigrateRumbleLevel(values, "game_rumble_level", "rumble_strength", 3, 3);
++  MigrateGameRumbleLevel(values);
    GameOverrides overrides;
    for (const auto& [key, value] : values) {
      const Option* option = FindOption(key);
-@@ -571,7 +585,13 @@
+@@ -571,7 +589,14 @@
    if (dlc_install_path.size() > 1) dlc_install_path.resize(1);
    int logging_policy = 0;
    int arcade_policy = 0;
 -  for (const auto& [key, value] : ReadValues(kStorage / "settings.txt")) {
 +  auto values = ReadValues(kStorage / "settings.txt");
-+  MigrateRumbleLevel(values, "game_rumble_level", "rumble_strength", 3, 3);
-+  MigrateRumbleLevel(values, "menu_rumble_level", "menu_rumble_strength", 5, 1);
++  MigrateGameRumbleLevel(values);
++  MigrateRumbleLevel(values, "menu_vibration_strength", "menu_rumble_level", 6, 2);
++  MigrateRumbleLevel(values, "menu_vibration_strength", "menu_rumble_strength", 5, 3);
 +  // Before menu strength was separate, it used the game strength.
 +  if (!values.count("menu_vibration"))
-+    MigrateRumbleLevel(values, "menu_rumble_level", "rumble_strength", 3, 3);
++    MigrateRumbleLevel(values, "menu_vibration_strength", "rumble_strength", 3, 5);
 +  for (const auto& [key, value] : values) {
      if (key == "language") language = value;
      else if (key == "interface_language") interface_language = value;
      else if (key == "logging_policy") logging_policy = value;
-@@ -581,6 +601,8 @@
+@@ -581,6 +606,8 @@
      else if (const Option* option = FindOption(key))
        this->*option->field = std::clamp(value, 0, int(option->choices.size()) - 1);
    }
@@ -418,7 +423,7 @@
    if (language < 0 || language > 17) language = 0;
    if (interface_language < 0 || interface_language > 17) interface_language = 0;
    ui_language.store(SupportedUiLanguage(interface_language ? interface_language : console_language));
-@@ -626,15 +648,14 @@
+@@ -626,15 +653,14 @@
    cvars::clear_memory_page_state = clear_pages != 0;
    gpu_diag::read_released_pages = released_memory != 0;
    cvars::allow_avatar_initialization = avatar_compat != 0;
