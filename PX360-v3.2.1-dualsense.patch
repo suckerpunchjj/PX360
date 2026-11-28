@@ -1,0 +1,438 @@
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-1.0.2
++3.2.1
+--- a/include/xbox360ps5/dualsense_input.hpp
++++ b/include/xbox360ps5/dualsense_input.hpp
+@@ -16,7 +16,7 @@
+ struct DualSenseConfig {
+   uint8_t trigger_deadzone = 12;     // Raw 0..255 threshold (~5% default).
+   bool swap_bumpers_triggers = false;
+-  uint8_t rumble_scale_pct = 100;    // 0..100%.
++  uint8_t rumble_scale_half_percent = 200;  // 0..200 in 0.5% steps.
+   bool stick_keystrokes = true;      // Emit X_INPUT_KEYSTROKE for L-stick & triggers.
+   bool invert_ry = false;            // Invert right stick Y axis.
+ };
+--- a/include/xbox360ps5/i18n.hpp
++++ b/include/xbox360ps5/i18n.hpp
+@@ -110,10 +110,19 @@
+     {"Ignora toques leves nos gatilhos L2 e R2. Evita aceleração ou mira acidental no DualSense.",
+      "Ignores light touches on L2/R2 triggers to prevent accidental braking, throttle, or aiming on DualSense.",
+      "Ignora toques ligeros en L2/R2 para evitar pulsaciones accidentales en DualSense."},
+-    {"Intensidade da vibração", "Rumble strength", "Intensidad de vibración"},
+-    {"Ajusta a força dos motores de vibração do DualSense sem desligar o retorno tátil.",
+-     "Scales DualSense vibration motor intensity without disabling rumble completely.",
+-     "Ajusta la fuerza de vibración del DualSense sin desactivarla por completo."},
++    {"Vibração dos menus", "Menu vibration", "Vibración de los menús"},
++    {"Retorno tátil ao navegar nos menus do PX360.",
++     "Tactile feedback when navigating PX360 menus.",
++     "Respuesta táctil al navegar por los menús de PX360."},
++    {"Intensidade da vibração dos menus", "Menu vibration strength", "Intensidad de vibración de los menús"},
++    {"Ajusta a intensidade dos pulsos táteis nos menus do PX360.",
++     "Adjusts the strength of the vibration pulses in PX360 menus.",
++     "Ajusta la intensidad de los pulsos de vibración en los menús de PX360."},
++    {"Vibração nos jogos", "Game vibration", "Vibración en los juegos"},
++    {"Intensidade da vibração nos jogos", "Game vibration strength", "Intensidad de vibración en los juegos"},
++    {"Ajusta a intensidade da vibração solicitada pelo jogo.",
++     "Adjusts the strength of vibration requested by the game.",
++     "Ajusta la intensidad de la vibración solicitada por el juego."},
+     {"Trocar L1/R1 com L2/R2", "Swap L1/R1 with L2/R2", "Intercambiar L1/R1 con L2/R2"},
+     {"Inverte os botões de ombro (LB/RB) com os gatilhos (LT/RT) para este jogo.",
+      "Swaps bumper buttons (LB/RB) with triggers (LT/RT) for this game.",
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -10,6 +10,7 @@
+ #include "xbox360ps5/qr_code.hpp"
+ #include "xenia/ui/imgui_dialog.h"
+ #include "xenia/ui/immediate_drawer.h"
++#include <algorithm>
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -112,8 +113,18 @@
+   int xma_decoder = 0;          // 0 new, 1 old, 2 master.
+   int xma_inline = 0;           // XMA is decoded without a thread of its own.
+   // Controller.
+-  int vibration = 1;
+-  int rumble_strength = 3;         // 25%, 50%, 75%, 100%.
++  static constexpr int kDefaultMenuRumbleLevel = 0;  // 2.5%.
++  static constexpr int kDefaultGameRumbleLevel = 1;  // 5%.
++  int menu_vibration = 1;
++  int menu_rumble_strength = kDefaultMenuRumbleLevel;
++  int game_vibration = 1;
++  int game_rumble_strength = kDefaultGameRumbleLevel;
++  uint8_t MenuRumbleHalfPercent() const { return RumbleHalfPercent(menu_rumble_strength); }
++  uint8_t GameRumbleHalfPercent() const { return RumbleHalfPercent(game_rumble_strength); }
++  static uint8_t RumbleHalfPercent(int level) {
++    constexpr uint8_t levels[] = {5, 10, 20, 50, 100, 150, 200};
++    return levels[std::clamp(level, 0, 6)];
++  }
+   int deadzone_left = 0, deadzone_right = 0;  // In steps of 5%.
+   int trigger_deadzone = 1;        // 0%, 5%, 10%, 15%, 20%.
+   int swap_bumpers_triggers = 0;   // Swap L1<->L2 and R1<->R2.
+--- a/platform/ps5/dualsense_input.cpp
++++ b/platform/ps5/dualsense_input.cpp
+@@ -38,13 +38,13 @@
+   if (deadzone >= 250) return raw;
+   return uint8_t(std::clamp(int(raw - deadzone) * 255 / int(255 - deadzone), 0, 255));
+ }
+-// Lock-free packed config: bits [0..7]=trigger_dz, [8..15]=rumble_pct,
++// Lock-free packed config: bits [0..7]=trigger_dz, [8..15]=rumble_half_percent,
+ // [16]=swap, [17]=stick_keys, [18]=invert_ry.
+ std::atomic<uint32_t> g_config_packed{
+-    uint32_t(12u) | (100u << 8) | (1u << 17)};
++    uint32_t(12u) | (200u << 8) | (1u << 17)};
+ uint32_t PackConfig(const DualSenseConfig& c) {
+   return uint32_t(c.trigger_deadzone) |
+-         (uint32_t(std::min<uint8_t>(c.rumble_scale_pct, 100)) << 8) |
++         (uint32_t(std::min<uint8_t>(c.rumble_scale_half_percent, 200)) << 8) |
+          (c.swap_bumpers_triggers ? (1u << 16) : 0u) |
+          (c.stick_keystrokes ? (1u << 17) : 0u) |
+          (c.invert_ry ? (1u << 18) : 0u);
+@@ -52,7 +52,7 @@
+ DualSenseConfig UnpackConfig(uint32_t p) {
+   DualSenseConfig c;
+   c.trigger_deadzone = uint8_t(p & 0xFFu);
+-  c.rumble_scale_pct = uint8_t((p >> 8) & 0xFFu);
++  c.rumble_scale_half_percent = uint8_t((p >> 8) & 0xFFu);
+   c.swap_bumpers_triggers = (p & (1u << 16)) != 0;
+   c.stick_keystrokes = (p & (1u << 17)) != 0;
+   c.invert_ry = (p & (1u << 18)) != 0;
+@@ -315,8 +315,8 @@
+     if (user != user_ || !connected_) return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+   const DualSenseConfig cfg = GetDualSenseConfig();
+-  const uint16_t left = uint16_t(uint32_t(vibration->left_motor_speed) * cfg.rumble_scale_pct / 100u);
+-  const uint16_t right = uint16_t(uint32_t(vibration->right_motor_speed) * cfg.rumble_scale_pct / 100u);
++  const uint16_t left = uint16_t(uint32_t(vibration->left_motor_speed) * cfg.rumble_scale_half_percent / 200u);
++  const uint16_t right = uint16_t(uint32_t(vibration->right_motor_speed) * cfg.rumble_scale_half_percent / 200u);
+   last_rumble_packed_.store(uint32_t(left) | (uint32_t(right) << 16), std::memory_order_relaxed);
+   if (!rumble_) return X_RESULT_FROM_WIN32(50);  // Motor output not connected yet.
+   return rumble_(left, right) ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -827,8 +827,9 @@
+       "\"subchunk_saved_kb\":%llu,\"fault_watch\":%llu,\"fault_gpu\":%llu,"
+       "\"fault_pinned\":%llu,\"fault_unpinned\":%llu},"
+       "\"controller_config\":{\"deadzone_left_pct\":%d,\"deadzone_right_pct\":%d,"
+-      "\"trigger_deadzone\":%d,\"rumble_strength_pct\":%d,\"swap_bumpers_triggers\":%s,"
+-      "\"invert_ry\":%s,\"stick_keystrokes\":%s,\"vibration\":%s},\"controllers\":[",
++      "\"trigger_deadzone\":%d,\"rumble_strength_pct\":%.1f,\"swap_bumpers_triggers\":%s,"
++      "\"invert_ry\":%s,\"stick_keystrokes\":%s,\"vibration\":%s,"
++      "\"menu_vibration\":%s,\"menu_rumble_strength_pct\":%.1f},\"controllers\":[",
+       JsonText(XBOX360PS5_VERSION).c_str(), running ? "true" : "false",
+       JsonText(title_id).c_str(), JsonText(game_name).c_str(), double(fps),
+       gpu_diag::last_frame_draw_count.load(std::memory_order_relaxed),
+@@ -850,11 +851,12 @@
+       static_cast<unsigned long long>(gpu_diag::fault_src_pinned.load(std::memory_order_relaxed)),
+       static_cast<unsigned long long>(gpu_diag::fault_src_unpinned.load(std::memory_order_relaxed)),
+       cfg.deadzone_left * 5, cfg.deadzone_right * 5, cfg.trigger_deadzone * 5,
+-      (cfg.rumble_strength + 1) * 25,
++      cfg.GameRumbleHalfPercent() / 2.0,
+       cfg.swap_bumpers_triggers ? "true" : "false",
+       cfg.invert_ry ? "true" : "false",
+       cfg.stick_keystrokes ? "true" : "false",
+-      cfg.vibration ? "true" : "false");
++      cfg.game_vibration ? "true" : "false",
++      cfg.menu_vibration ? "true" : "false", cfg.MenuRumbleHalfPercent() / 2.0);
+   j += buf;
+   for (size_t i = 0; i < 4; ++i) {
+     DualSenseTelemetry pt = inputs[i] ? inputs[i]->Telemetry() : DualSenseTelemetry{};
+@@ -1383,10 +1385,6 @@
+       }
+       for (size_t n = 0; n < 4; ++n) if (owners_[n] >= 0 && handles_[n] < 0) {
+         handles_[n] = scePadOpen(owners_[n], 0, 0, nullptr);
+-        if (handles_[n] >= 0) {
+-          const int vrc = scePadSetVibrationMode(handles_[n], 1 /* SCE_PAD_VIBRATION_MODE_COMPATIBLE */);
+-          XELOGW("DualSense: pad {} vibration mode COMPATIBLE -> 0x{:08X}", n + 1, unsigned(vrc));
+-        }
+         applied_lightbar_[n] = applied_trigger_[n] = -1;
+         last_connected_[n] = false;
+         std::printf("NATIVE PAD player=%zu user=%08x handle=%08x\n", n + 1, unsigned(owners_[n]), unsigned(handles_[n]));
+@@ -1404,7 +1402,11 @@
+     state.lx = bytes[4]; state.ly = bytes[5]; state.rx = bytes[6]; state.ry = bytes[7];
+     state.l2 = bytes[8]; state.r2 = bytes[9]; state.connected = bytes[76] != 0;
+     if (state.connected && !last_connected_[slot]) {
+-      // Controller reconnected (e.g. woke from sleep): force re-apply of lightbar & trigger state.
++      // Set motor mode on initial connection and after waking or reconnecting.
++      // scePadSetVibration uses compatible mode (2). Mode 1 uses HD haptics.
++      constexpr int32_t kVibrationModeCompatible = 2;
++      const int vrc = scePadSetVibrationMode(handles_[slot], kVibrationModeCompatible);
++      XELOGW("DualSense: pad {} vibration mode COMPATIBLE -> 0x{:08X}", slot + 1, unsigned(vrc));
+       applied_lightbar_[slot] = applied_trigger_[slot] = -1;
+     }
+     last_connected_[slot] = state.connected;
+@@ -1458,6 +1460,49 @@
+   }
+   bool Rumble(size_t slot, uint16_t left, uint16_t right) {
+     std::lock_guard<std::mutex> lock(mutex_);
++    // Menu feedback owns P1's motors for the duration of a menu pulse.
++    if (slot == 0 && (ui_haptic_l_ || ui_haptic_r_)) return true;
++    if ((left || right) && xbox360ps5::GetDualSenseConfig().rumble_scale_half_percent == 0)
++      left = right = 0;
++    return WriteRumbleLocked(slot, left, right);
++  }
++  void TickUiHaptic(bool enabled, uint8_t half_percent) {
++    const auto now = std::chrono::steady_clock::now();
++    const uint64_t packed = xbox360ps5::ui_haptics_detail::g_pending.load(std::memory_order_acquire);
++    const uint32_t seq = uint32_t(packed >> 32);
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!enabled) {
++      ui_haptic_seq_ = seq;
++      StopUiHapticLocked();
++    } else if (seq != ui_haptic_seq_) {
++      ui_haptic_seq_ = seq;
++      const uint8_t l = uint8_t((uint32_t(packed & 0xFFu) * uint32_t(half_percent)) / 200u);
++      const uint8_t r = uint8_t((uint32_t((packed >> 8) & 0xFFu) * uint32_t(half_percent)) / 200u);
++      const uint32_t dur_ms = uint32_t((packed >> 16) & 0xFFFFu);
++      ui_haptic_until_ = now + std::chrono::milliseconds(dur_ms);
++      if ((l != ui_haptic_l_ || r != ui_haptic_r_) &&
++          WriteRumbleLocked(0, uint16_t(l) << 8, uint16_t(r) << 8)) {
++        ui_haptic_l_ = l;
++        ui_haptic_r_ = r;
++      }
++    } else if (now >= ui_haptic_until_) {
++      StopUiHapticLocked();
++    }
++  }
++  void StopUiHaptic() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    StopUiHapticLocked();
++  }
++  int32_t user = 0xff;
++ private:
++  void StopUiHapticLocked() {
++    if (ui_haptic_l_ || ui_haptic_r_) {
++      WriteRumbleLocked(0, 0, 0);
++      ui_haptic_l_ = 0;
++      ui_haptic_r_ = 0;
++    }
++  }
++  bool WriteRumbleLocked(size_t slot, uint16_t left, uint16_t right) {
+     if (slot >= 4 || handles_[slot] < 0) return false;
+     const uint8_t motors[2] = {uint8_t(left >> 8), uint8_t(right >> 8)};
+     const int rc = scePadSetVibration(handles_[slot], motors);
+@@ -1468,41 +1513,6 @@
+     }
+     return rc >= 0;
+   }
+-  void TickUiHaptic(bool enabled, int rumble_strength_idx) {
+-    const auto now = std::chrono::steady_clock::now();
+-    const uint64_t packed = xbox360ps5::ui_haptics_detail::g_pending.load(std::memory_order_acquire);
+-    const uint32_t seq = uint32_t(packed >> 32);
+-    if (seq != ui_haptic_seq_) {
+-      ui_haptic_seq_ = seq;
+-      if (enabled) {
+-        static constexpr int kPct[] = {25, 50, 75, 100};
+-        const int pct = kPct[std::clamp(rumble_strength_idx, 0, 3)];
+-        const uint8_t l = uint8_t((uint32_t(packed & 0xFFu) * uint32_t(pct)) / 100u);
+-        const uint8_t r = uint8_t((uint32_t((packed >> 8) & 0xFFu) * uint32_t(pct)) / 100u);
+-        const uint32_t dur_ms = uint32_t((packed >> 16) & 0xFFFFu);
+-        ui_haptic_until_ = now + std::chrono::milliseconds(dur_ms);
+-        if (l != ui_haptic_l_ || r != ui_haptic_r_) {
+-          Rumble(0, uint16_t(l) << 8, uint16_t(r) << 8);
+-          ui_haptic_l_ = l;
+-          ui_haptic_r_ = r;
+-        }
+-      }
+-    } else if ((ui_haptic_l_ || ui_haptic_r_) && (!enabled || now >= ui_haptic_until_)) {
+-      Rumble(0, 0, 0);
+-      ui_haptic_l_ = 0;
+-      ui_haptic_r_ = 0;
+-    }
+-  }
+-  void StopUiHaptic() {
+-    if (ui_haptic_l_ || ui_haptic_r_) {
+-      Rumble(0, 0, 0);
+-      ui_haptic_l_ = 0;
+-      ui_haptic_r_ = 0;
+-    }
+-    ui_haptic_until_ = std::chrono::steady_clock::time_point::min();
+-  }
+-  int32_t user = 0xff;
+- private:
+   std::array<int32_t, 4> owners_, handles_;
+   std::array<int, 4> applied_lightbar_{-1, -1, -1, -1};
+   std::array<int, 4> applied_trigger_{-1, -1, -1, -1};
+@@ -1938,6 +1948,14 @@
+         if (xbox360ps5::WebSettingsKey().empty()) return;
+         xbox360ps5::PublishWebState(WebState(global, launcher.Games(), running_id, running_name));
+       };
++      const auto apply_game_settings = [&] {
++        const bool was_enabled = xbox360ps5::GetDualSenseConfig().rumble_scale_half_percent != 0;
++        settings.Apply();
++        if (was_enabled && !settings.game_vibration) {
++          for (size_t slot = 0; slot < player_inputs.size(); ++slot)
++            pad.Rumble(slot, 0, 0);
++        }
++      };
+       const auto apply_web = [&](bool in_game) {
+         const auto changes = xbox360ps5::TakeWebChanges();
+         if (changes.empty()) return false;
+@@ -1960,7 +1978,7 @@
+         }
+         if (in_game) {
+           settings = xbox360ps5::ForGame(global, settings_title, overrides);
+-          settings.Apply();
++          apply_game_settings();
+           ApplyPicture(settings, emulator.graphics_system()->presenter());
+         } else {
+           global.Apply();
+@@ -2457,7 +2475,7 @@
+             else if (pressed & 0x30000000u) xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::favorite);
+             else if (pressed & 0xD008u) xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::confirm);
+             else if (pressed & 0xF0u) xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::tick);
+-            pad.TickUiHaptic(global.vibration != 0, global.rumble_strength);
++            pad.TickUiHaptic(global.menu_vibration != 0, global.MenuRumbleHalfPercent());
+             // Switching the achievement notifications on shows what one looks like.
+             if (global.achievement_toasts && !toasts_were)
+               xbox360ps5::Notify({"PX360", Tr("Avisos de conquista ligados"), "", true});
+@@ -2476,9 +2494,9 @@
+           game = chosen.path;
+           // Show the loading screen + tactile power-up pulse before launch blocks this thread.
+           xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::launch);
+-          pad.TickUiHaptic(global.vibration != 0, global.rumble_strength);
++          pad.TickUiHaptic(global.menu_vibration != 0, global.MenuRumbleHalfPercent());
+           for (int frame = 0; frame < 12; ++frame) {
+-            pad.TickUiHaptic(global.vibration != 0, global.rumble_strength);
++            pad.TickUiHaptic(global.menu_vibration != 0, global.MenuRumbleHalfPercent());
+             context.Tick(); window.Paint(); usleep(16000);
+           }
+           pad.StopUiHaptic();
+@@ -2503,7 +2521,7 @@
+           restart = true;
+           break;
+         }
+-        settings.Apply();
++        apply_game_settings();
+         emulator.kernel_state()->content_manager()->SetMarketplaceRoot(
+             global.dlc_install_path.empty() ? std::filesystem::path{} :
+                                                std::filesystem::path(global.dlc_install_path.front()));
+@@ -2751,7 +2769,7 @@
+             guide.open = !guide.open;
+             xbox360ps5::PlayUiSound(guide.open ? xbox360ps5::UiSound::select : xbox360ps5::UiSound::back);
+             xbox360ps5::TriggerUiHaptic(guide.open ? xbox360ps5::UiHaptic::confirm : xbox360ps5::UiHaptic::back);
+-            pad.TickUiHaptic(settings.vibration != 0, settings.rumble_strength);
++            pad.TickUiHaptic(settings.menu_vibration != 0, settings.MenuRumbleHalfPercent());
+             guide.page = guide.row = 0;
+             guide.hint = 0.0f;
+             guide_held = ~0u;
+@@ -2782,7 +2800,7 @@
+             else if (pressed & 0xC00u) xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::tab_switch);
+             else if (pressed & 0x4000u) xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::confirm);
+             else if (pressed & 0xF0u) xbox360ps5::TriggerUiHaptic(xbox360ps5::UiHaptic::tick);
+-            pad.TickUiHaptic(settings.vibration != 0, settings.rumble_strength);
++            pad.TickUiHaptic(settings.menu_vibration != 0, settings.MenuRumbleHalfPercent());
+             if (guide.text_viewer_open) {
+               const int max_s = std::max(0, int(guide.text_lines.size()) - 1);
+               if (pressed & 0x10) guide.text_scroll = std::max(0, guide.text_scroll - 1);
+@@ -2824,7 +2842,7 @@
+                 global.*option.field = option.recommended;
+                 global.Save();
+               }
+-              settings.Apply();
++              apply_game_settings();
+               ApplyPicture(settings, emulator.graphics_system()->presenter(), guide.open);
+               publish_web(settings_title, game_name);
+               XELOGW("Guide: {} reset to default {}", option.key, option.choices[size_t(option.recommended)]);
+@@ -2876,7 +2894,7 @@
+                   break;
+               }
+               if (changed) {
+-                settings.Apply();
++                apply_game_settings();
+                 ApplyPicture(settings, emulator.graphics_system()->presenter(), guide.open);
+                 show_web_address();
+                 publish_web(settings_title, game_name);
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -173,6 +173,7 @@
+   using S = Settings;
+   using W = OptionWhen;
+   static const std::vector<const char*> off_on = {"Desligado", "Ligado"};
++  static const std::vector<const char*> rumble_levels = {"2.5%", "5%", "10%", "25%", "50%", "75%", "100%"};
+   static const std::vector<const char*> dead = {"0%", "5%", "10%", "15%", "20%", "25%"};
+   static const std::vector<Option> options = {
+       {"image_filter", &S::image_filter, 0, W::live, 0, true, "Filtro de imagem",
+@@ -309,11 +310,16 @@
+       {"touchpad_menu", &S::touchpad_menu, 3, W::live, 1, false, "Clique do touchpad",
+        "Abre o guia: o touchpad chama o guia do emulador durante o jogo, e o botão Back do Xbox fica dentro do guia. Botão Back: o touchpad é o Back do Xbox, e o guia abre com OPTIONS + touchpad.",
+        {"Botão Back", "Abre o guia"}},
+-      {"vibration", &S::vibration, 3, W::live, 1, true, "Vibração",
++      {"menu_vibration", &S::menu_vibration, 3, W::live, 1, false, "Vibração dos menus",
++       "Retorno tátil ao navegar nos menus do PX360.", {"Desligada", "Ligada"}},
++      {"menu_rumble_level", &S::menu_rumble_strength, 3, W::live, S::kDefaultMenuRumbleLevel, false, "Intensidade da vibração dos menus",
++       "Ajusta a intensidade dos pulsos táteis nos menus do PX360.",
++       rumble_levels},
++      {"vibration", &S::game_vibration, 3, W::live, 1, true, "Vibração nos jogos",
+        "A vibração que os jogos pedem vai para o controle.", {"Desligada", "Ligada"}},
+-      {"rumble_strength", &S::rumble_strength, 3, W::live, 3, true, "Intensidade da vibração",
+-       "Ajusta a força dos motores de vibração do DualSense sem desligar o retorno tátil.",
+-       {"25%", "50%", "75%", "100%"}},
++      {"game_rumble_level", &S::game_rumble_strength, 3, W::live, S::kDefaultGameRumbleLevel, true, "Intensidade da vibração nos jogos",
++       "Ajusta a intensidade da vibração solicitada pelo jogo.",
++       rumble_levels},
+       {"deadzone_left", &S::deadzone_left, 3, W::live, 0, true, "Zona morta do analógico esquerdo",
+        "Ignora movimentos pequenos do analógico. Aumente se o personagem anda sozinho.", dead},
+       {"deadzone_right", &S::deadzone_right, 3, W::live, 0, true, "Zona morta do analógico direito",
+@@ -380,8 +386,16 @@
+   for (const auto& option : Options()) if (key == option.key) return &option;
+   return nullptr;
+ }
++// The new keys use an expanded, ordered list of strength choices.
++void MigrateRumbleLevel(std::map<std::string, int>& values, const char* key,
++                        const char* legacy_key, int legacy_max, int offset) {
++  const auto old = values.find(legacy_key);
++  if (old != values.end() && old->second >= 0 && old->second <= legacy_max)
++    values.try_emplace(key, old->second + offset);
++}
+ // Keeps what the table knows, inside its range.
+-GameOverrides Checked(const std::map<std::string, int>& values) {
++GameOverrides Checked(std::map<std::string, int> values) {
++  MigrateRumbleLevel(values, "game_rumble_level", "rumble_strength", 3, 3);
+   GameOverrides overrides;
+   for (const auto& [key, value] : values) {
+     const Option* option = FindOption(key);
+@@ -571,7 +585,13 @@
+   if (dlc_install_path.size() > 1) dlc_install_path.resize(1);
+   int logging_policy = 0;
+   int arcade_policy = 0;
+-  for (const auto& [key, value] : ReadValues(kStorage / "settings.txt")) {
++  auto values = ReadValues(kStorage / "settings.txt");
++  MigrateRumbleLevel(values, "game_rumble_level", "rumble_strength", 3, 3);
++  MigrateRumbleLevel(values, "menu_rumble_level", "menu_rumble_strength", 5, 1);
++  // Before menu strength was separate, it used the game strength.
++  if (!values.count("menu_vibration"))
++    MigrateRumbleLevel(values, "menu_rumble_level", "rumble_strength", 3, 3);
++  for (const auto& [key, value] : values) {
+     if (key == "language") language = value;
+     else if (key == "interface_language") interface_language = value;
+     else if (key == "logging_policy") logging_policy = value;
+@@ -581,6 +601,8 @@
+     else if (const Option* option = FindOption(key))
+       this->*option->field = std::clamp(value, 0, int(option->choices.size()) - 1);
+   }
++  // Older settings used the same toggle and strength for menus and games.
++  if (!values.count("menu_vibration")) menu_vibration = game_vibration;
+   if (language < 0 || language > 17) language = 0;
+   if (interface_language < 0 || interface_language > 17) interface_language = 0;
+   ui_language.store(SupportedUiLanguage(interface_language ? interface_language : console_language));
+@@ -626,15 +648,14 @@
+   cvars::clear_memory_page_state = clear_pages != 0;
+   gpu_diag::read_released_pages = released_memory != 0;
+   cvars::allow_avatar_initialization = avatar_compat != 0;
+-  xe::hid::cvars::vibration = vibration != 0;
++  xe::hid::cvars::vibration = game_vibration != 0;
+   xe::hid::cvars::left_stick_deadzone_percentage = deadzone_left * 0.05;
+   xe::hid::cvars::right_stick_deadzone_percentage = deadzone_right * 0.05;
+   {
+     DualSenseConfig dcfg;
+     static constexpr uint8_t kTrigDz[] = {0, 12, 25, 38, 51};
+-    static constexpr uint8_t kRumblePct[] = {25, 50, 75, 100};
+     dcfg.trigger_deadzone = kTrigDz[std::clamp(trigger_deadzone, 0, 4)];
+-    dcfg.rumble_scale_pct = kRumblePct[std::clamp(rumble_strength, 0, 3)];
++    dcfg.rumble_scale_half_percent = game_vibration ? GameRumbleHalfPercent() : 0;
+     dcfg.swap_bumpers_triggers = swap_bumpers_triggers != 0;
+     dcfg.invert_ry = invert_ry != 0;
+     dcfg.stick_keystrokes = stick_keystrokes != 0;
