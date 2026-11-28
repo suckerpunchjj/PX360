@@ -1,0 +1,881 @@
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-3.2.1
++3.2.2
+--- a/include/xbox360ps5/covers.hpp
++++ b/include/xbox360ps5/covers.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Box art for the launcher, fetched from XboxUnity (the service the Aurora
+-// dashboard uses) over plain HTTP, and title ids read from a game's own files
++// dashboard uses) over HTTPS on PS5, and title ids read from a game's own files
+ // so that covers and patches are found before the game first runs.
+ #pragma once
+ #include <atomic>
+@@ -23,6 +23,8 @@
+ std::string ReadXexField(const std::filesystem::path& xex, uint32_t field);
+ std::string ReadIsoField(const std::filesystem::path& iso, uint32_t field);
+ std::string ReadZarField(const std::filesystem::path& zar, uint32_t field);
++// PS5 HTTPS download of the Xenia Canary patch repository snapshot.
++bool DownloadCommunityPatchArchive(std::vector<uint8_t>& body, std::string& error);
+ // Where a downloaded cover is kept: <folder>/<TITLEID>.jpg (or .png).
+ std::filesystem::path CoverFile(const std::string& title_id);
+ // Downloads, one after another on a thread of its own, the covers the list
+--- a/include/xbox360ps5/game_patches.hpp
++++ b/include/xbox360ps5/game_patches.hpp
+@@ -2,7 +2,10 @@
+ // Game patches in the Xenia Canary format (`<title id> - <name>.patch.toml`):
+ // values written into the game's memory after it is loaded and before it runs.
+ #pragma once
++#include <atomic>
+ #include <cstdint>
++#include <mutex>
++#include <thread>
+ #include <string>
+ #include <vector>
+ namespace xe {
+@@ -24,6 +27,28 @@
+ };
+ // Reads one patch file. False when it is not a usable patch file.
+ bool ReadPatchFile(const std::string& path, PatchFile& file);
++class CommunityPatchSearch {
++ public:
++  ~CommunityPatchSearch();
++  void Search(std::vector<uint32_t> title_ids);
++  void Install();
++  bool Busy() const { return busy_; }
++  bool ReadyToInstall() const { return !busy_ && ready_; }
++  bool TakeInstalled() { return installed_.exchange(false); }
++  std::string Status() const;
++
++ private:
++  struct Offer { std::string name, content; };
++  void Find(std::vector<uint32_t> title_ids);
++  void InstallOffers();
++  void SetStatus(std::string status);
++
++  std::thread worker_;
++  std::atomic<bool> busy_{false}, ready_{false}, installed_{false};
++  mutable std::mutex status_mutex_;
++  std::string status_;
++  std::vector<Offer> offers_;  // Accessed by one worker at a time.
++};
+ // The patch files for a title, with the user's on/off choices applied.
+ std::vector<PatchFile> LoadPatchFiles(uint32_t title_id);
+ void SavePatchChoice(uint32_t title_id, const std::string& name, bool enabled);
+--- a/include/xbox360ps5/i18n.hpp
++++ b/include/xbox360ps5/i18n.hpp
+@@ -521,6 +521,21 @@
+     {"Grava cada chamada do jogo ao sistema no log. Deixa os jogos mais lentos; use só para investigar um problema.", "Log every game system call. Slows games down; enable only for troubleshooting.", "Registra cada llamada al sistema. Reduce el rendimiento; úsalo solo para investigar problemas."},
+     {"Mostrar FPS no jogo", "Show FPS in game", "Mostrar FPS en el juego"},
+     {"Mostra no canto da tela quantos quadros por segundo o jogo entrega.", "Show game frames per second in the corner of the screen.", "Muestra los fotogramas por segundo en la esquina de la pantalla."},
++    {"Buscar patches da comunidade", "Search community patches", "Buscar parches de la comunidad"},
++    {"Pressione para importar", "Press to import", "Pulsa para importar"},
++    {"Busca no Xenia Canary patches para a biblioteca. Pressione X novamente para importar e ative os patches na aba de cada jogo.", "Searches Xenia Canary for library patches. Press Cross again to import, then enable patches in each game's Patches tab.", "Busca parches de Xenia Canary para la biblioteca. Pulsa X de nuevo para importar y actívalos en la pestaña de cada juego."},
++    {"Nenhum jogo identificado para buscar.", "No identified games to search.", "No hay juegos identificados para buscar."},
++    {"Buscando patches da comunidade do Xenia Canary...", "Searching Xenia Canary community patches...", "Buscando parches de la comunidad de Xenia Canary..."},
++    {"Falha na busca de patches: ", "Community patch search failed: ", "Falló la búsqueda de parches: "},
++    {"Não foi possível ler o pacote de patches.", "Could not read the community patch archive.", "No se pudo leer el archivo de parches."},
++    {"Nenhum patch da comunidade encontrado para sua biblioteca.", "No community patches found for your library.", "No se encontraron parches para tu biblioteca."},
++    {"Os patches da sua biblioteca já estão atualizados.", "Community patches for your library are up to date.", "Los parches de tu biblioteca están al día."},
++    {" arquivos de patch para ", " patch files for ", " archivos de parches para "},
++    {" jogos. Pressione X para importar.", " games. Press Cross to import.", " juegos. Pulsa X para importar."},
++    {"Importando patches da comunidade...", "Importing community patches...", "Importando parches de la comunidad..."},
++    {"Não foi possível abrir a pasta de patches da comunidade.", "Could not open the community patches folder.", "No se pudo abrir la carpeta de parches de la comunidad."},
++    {" arquivos de patch da comunidade importados.", " community patch files imported.", " archivos de parches importados."},
++    {" falharam. Pressione X para tentar de novo.", " failed. Press Cross to retry.", " fallaron. Pulsa X para reintentar."},
+     {"Baixar capas", "Download covers", "Descargar carátulas"},
+     {"Baixando...", "Downloading...", "Descargando..."},
+     {"Baixa do XboxUnity (o mesmo serviço do Aurora) as capas dos jogos que ainda não têm uma. Precisa de internet no PS5. Uma imagem cover.jpg na pasta do jogo sempre tem prioridade.", "Download missing covers from XboxUnity, also used by Aurora. Requires internet on PS5. A cover.jpg in the game folder takes priority.", "Descarga carátulas de XboxUnity, también usado por Aurora. Requiere internet en PS5. Un cover.jpg en la carpeta del juego tiene prioridad."},
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -295,6 +295,7 @@
+   void RefreshInstalledUpdate();
+   void CreateHomeTile();
+   void BulkUpdateAction();
++  void CommunityPatchAction();
+   std::vector<TitleUpdateQuery> UpdateQueries(bool all) const;
+   // Builds the shelf again and says what changed: in the settings row when
+   // the user asked, as a notice on the shelf when the folders changed.
+@@ -404,6 +405,7 @@
+   CoverDownloader covers_;
+   bool covers_requested_ = false;  // The automatic download, once for each time the shelf is built from the folders.
+   TitleUpdater game_updates_, bulk_updates_;
++  CommunityPatchSearch community_patches_;
+   std::string update_game_id_;  // The game game_updates_ looked at.
+   InstalledUpdateInfo installed_update_;
+   std::string update_remove_msg_;
+--- a/src/covers.cpp
++++ b/src/covers.cpp
+@@ -22,10 +22,32 @@
+ #include <unistd.h>
+ #if XE_PLATFORM_PS5
+ // The system resolver (libSceNet): the title has no resolv.conf for libc's.
+-extern "C" int sceNetResolverCreate(const char* name, int memory, int flags);
+-extern "C" int sceNetResolverStartNtoa(int resolver, const char* host, in_addr* address, int timeout,
+-                                       int retries, int flags);
+-extern "C" int sceNetResolverDestroy(int resolver);
++extern "C" {
++int sceNetPoolCreate(const char*, int, int);
++int sceNetPoolDestroy(int);
++int sceSslInit(size_t);
++int sceSslTerm(int);
++int sceHttpInit(int, int, size_t);
++int sceHttpTerm(int);
++int sceHttpCreateTemplate(int, const char*, int, int);
++int sceHttpDeleteTemplate(int);
++int sceHttpSetAutoRedirect(int, int);
++int sceHttpSetResolveTimeOut(int, uint32_t);
++int sceHttpSetConnectTimeOut(int, uint32_t);
++int sceHttpSetSendTimeOut(int, uint32_t);
++int sceHttpSetRecvTimeOut(int, uint32_t);
++int sceHttpsEnableOption(int, uint32_t);
++int sceHttpCreateConnectionWithURL(int, const char*, int);
++int sceHttpDeleteConnection(int);
++int sceHttpCreateRequestWithURL(int, int, const char*, uint64_t);
++int sceHttpDeleteRequest(int);
++int sceHttpAddRequestHeader(int, const char*, const char*, uint32_t);
++int sceHttpSendRequest(int, const void*, size_t);
++int sceHttpGetStatusCode(int, int*);
++int sceHttpGetAllResponseHeaders(int, char**, size_t*);
++int sceHttpReadData(int, void*, size_t);
++}
++
+ #endif
+ namespace xbox360ps5 {
+ namespace {
+@@ -57,6 +79,7 @@
+   return std::fread(out.data(), 1, size, file) == size;
+ }
+ 
++#if !XE_PLATFORM_PS5
+ // One A record for host straight from a public DNS server, over UDP. The
+ // console's own DNS is often a jailbreak helper that blocks or redirects
+ // sites; asking a public server for this one name leaves that setting alone.
+@@ -114,17 +137,6 @@
+ }
+ 
+ in_addr_t SystemResolve(const char* host) {
+-#if XE_PLATFORM_PS5
+-  {
+-    const int resolver = sceNetResolverCreate("xbox360ps5", 0, 0);
+-    if (resolver >= 0) {
+-      in_addr address{};
+-      const int status = sceNetResolverStartNtoa(resolver, host, &address, 5 * 1000 * 1000, 2, 0);
+-      sceNetResolverDestroy(resolver);
+-      if (status >= 0 && address.s_addr) return address.s_addr;
+-    }
+-  }
+-#endif
+   addrinfo hints{}, *found = nullptr;
+   hints.ai_family = AF_INET;
+   hints.ai_socktype = SOCK_STREAM;
+@@ -207,6 +219,102 @@
+   return !body.empty();
+ }
+ 
++#endif
++
++#if XE_PLATFORM_PS5
++class HttpsRequest {
++ public:
++  HttpsRequest() = default;
++  HttpsRequest(const HttpsRequest&) = delete;
++  HttpsRequest& operator=(const HttpsRequest&) = delete;
++  ~HttpsRequest() {
++    if (request_ >= 0) sceHttpDeleteRequest(request_);
++    if (connection_ >= 0) sceHttpDeleteConnection(connection_);
++    if (template_ >= 0) sceHttpDeleteTemplate(template_);
++    if (http_ >= 0) sceHttpTerm(http_);
++    if (ssl_ >= 0) sceSslTerm(ssl_);
++    if (pool_ >= 0) sceNetPoolDestroy(pool_);
++  }
++
++  bool Open(const char* host, const std::string& path, std::string& error,
++            uint32_t read_timeout_us = 15'000'000) {
++    const std::string url = std::string("https://") + host + path;
++    constexpr int kHttp11 = 2;
++    constexpr int kGet = 0;
++    constexpr uint32_t kConnectTimeoutUs = 5'000'000;
++    // Verify the server certificate chain, hostname and dates, and send SNI.
++    constexpr uint32_t kTlsVerification = 0x01 | 0x04 | 0x08 | 0x10 | 0x20 | 0x80;
++    int rc = pool_ = sceNetPoolCreate("PX360-HTTPS", 1024 * 1024, 0);
++    if (rc >= 0) rc = ssl_ = sceSslInit(2 * 1024 * 1024);
++    if (rc >= 0) rc = http_ = sceHttpInit(pool_, ssl_, 4 * 1024 * 1024);
++    if (rc >= 0) rc = template_ = sceHttpCreateTemplate(http_, "PX360", kHttp11, 0);
++    if (rc >= 0) rc = sceHttpsEnableOption(template_, kTlsVerification);
++    if (rc >= 0) rc = sceHttpSetAutoRedirect(template_, 0);
++    if (rc >= 0) rc = sceHttpSetResolveTimeOut(template_, kConnectTimeoutUs);
++    if (rc >= 0) rc = sceHttpSetConnectTimeOut(template_, kConnectTimeoutUs);
++    if (rc >= 0) rc = sceHttpSetSendTimeOut(template_, kConnectTimeoutUs);
++    if (rc >= 0) rc = sceHttpSetRecvTimeOut(template_, read_timeout_us);
++    if (rc >= 0) rc = connection_ = sceHttpCreateConnectionWithURL(template_, url.c_str(), 0);
++    if (rc >= 0) rc = request_ = sceHttpCreateRequestWithURL(connection_, kGet, url.c_str(), 0);
++    if (rc >= 0) rc = sceHttpAddRequestHeader(request_, "Accept-Encoding", "identity", 0);
++    if (rc >= 0) rc = sceHttpSendRequest(request_, nullptr, 0);
++    int status = 0;
++    if (rc >= 0) rc = sceHttpGetStatusCode(request_, &status);
++    if (rc < 0) {
++      XELOGW("HTTPS {}{} failed (0x{:08X})", host, path, unsigned(rc));
++      error = Tr("sem conexão com ") + std::string(host);
++      return false;
++    }
++    if (status != 200) {
++      error = Tr("o servidor respondeu ") + std::to_string(status);
++      return false;
++    }
++    return true;
++  }
++
++  std::string Headers() const {
++    char* data = nullptr;
++    size_t size = 0;
++    if (sceHttpGetAllResponseHeaders(request_, &data, &size) < 0 || !data) return {};
++    return std::string(data, size);
++  }
++
++  int Read(void* bytes, size_t size) const {
++    return sceHttpReadData(request_, bytes, size);
++  }
++
++ private:
++  int pool_ = -1, ssl_ = -1, http_ = -1, template_ = -1, connection_ = -1, request_ = -1;
++};
++bool GetHttps(const char* host, const std::string& path, std::vector<uint8_t>& body,
++              std::string& error) {
++  HttpsRequest request;
++  body.clear();
++  if (!request.Open(host, path, error)) return false;
++
++  constexpr size_t kMaxResponse = 8u << 20;
++  uint8_t block[16384];
++  for (;;) {
++    const int got = request.Read(block, sizeof(block));
++    if (got == 0) return true;
++    if (got < 0 || size_t(got) > kMaxResponse - body.size()) {
++      body.clear();
++      error = Tr("resposta incompleta");
++      return false;
++    }
++    body.insert(body.end(), block, block + got);
++  }
++}
++#endif
++
++bool GetXboxUnity(const std::string& path, std::vector<uint8_t>& body, std::string& error) {
++#if XE_PLATFORM_PS5
++  return GetHttps(kHost, path, body, error);
++#else
++  return HttpGet(path, body, error);
++#endif
++}
++
+ // The covers XboxUnity has for a title: the official one first, then the best rated.
+ std::string ChooseCover(const std::string& json) {
+   std::string best;
+@@ -224,6 +332,7 @@
+   return best;
+ }
+ 
++#if !XE_PLATFORM_PS5
+ // A connection to the server; -1 with `error` set when none of its addresses answers.
+ int ConnectToHost(int seconds, std::string& error) {
+   for (const in_addr_t address : Candidates(kHost)) {
+@@ -242,6 +351,11 @@
+   error = Tr("sem conexão com ") + std::string(kHost) + Tr(" (o PS5 está na internet?)");
+   return -1;
+ }
++struct TitleUpdateSocket {
++  int fd;
++  ~TitleUpdateSocket() { if (fd >= 0) close(fd); }
++};
++#endif
+ bool NoConnection(const std::string& why) { return why.rfind(Tr("sem conexão com "), 0) == 0 || why == Tr("sem socket"); }
+ 
+ // A GET whose body goes straight to <folder>/<the server's file name>: a
+@@ -249,16 +363,22 @@
+ // renamed once whole and recognised as a package.
+ bool HttpDownload(const std::string& path, const fs::path& folder, const std::string& fallback_name, std::string& saved,
+                   std::string& error, const std::function<void(uint64_t, uint64_t)>& progress) {
+-  const int stream = ConnectToHost(30, error);
++  std::vector<uint8_t> block(64 * 1024);
++#if XE_PLATFORM_PS5
++  HttpsRequest request;
++  if (!request.Open(kHost, path, error, 30'000'000)) return false;
++  const std::string head = request.Headers();
++  if (head.empty()) { error = Tr("resposta incompleta"); return false; }
++#else
++  const TitleUpdateSocket socket{ConnectToHost(30, error)};
++  const int stream = socket.fd;
+   if (stream < 0) return false;
+   const std::string request = "GET " + path + " HTTP/1.1\r\nHost: " + kHost +
+                               "\r\nUser-Agent: Xbox360PS5\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+   if (send(stream, request.data(), request.size(), 0) != ssize_t(request.size())) {
+-    close(stream);
+     error = Tr("resposta incompleta");
+     return false;
+   }
+-  std::vector<uint8_t> block(64 * 1024);
+   std::string raw;
+   size_t separator = std::string::npos;
+   while ((separator = raw.find("\r\n\r\n")) == std::string::npos && raw.size() < 16384) {
+@@ -266,19 +386,23 @@
+     if (got <= 0) break;
+     raw.append(reinterpret_cast<const char*>(block.data()), size_t(got));
+   }
+-  if (separator == std::string::npos) { close(stream); error = Tr("resposta incompleta"); return false; }
++  if (separator == std::string::npos) { error = Tr("resposta incompleta"); return false; }
+   const std::string head = raw.substr(0, separator);
++#endif
+   std::string lower = head;
+   std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
++#if !XE_PLATFORM_PS5
+   if (lower.compare(0, 12, "http/1.1 200") && lower.compare(0, 12, "http/1.0 200")) {
+-    close(stream);
+     error = Tr("o servidor respondeu ") + lower.substr(9, 3);
+     return false;
+   }
++#endif
+   uint64_t expected = 0;
+   if (const size_t at = lower.find("content-length:"); at != std::string::npos)
+     expected = std::strtoull(head.c_str() + at + 15, nullptr, 10);
++#if !XE_PLATFORM_PS5
+   const bool chunked = lower.find("transfer-encoding: chunked") != std::string::npos;
++#endif
+   std::string name;
+   if (const size_t at = lower.find("filename="); at != std::string::npos) {
+     for (size_t from = at + 9; from < head.size() && head[from] != '\r' && head[from] != ';'; ++from) {
+@@ -290,14 +414,15 @@
+   if (name.empty() || name.find_first_not_of('.') == std::string::npos) name = fallback_name;
+   std::error_code ec;
+   fs::create_directories(folder, ec);
+-  if (ec) { close(stream); error = "could not create " + folder.string(); return false; }
++  if (ec) { error = "could not create " + folder.string(); return false; }
+   if (expected) {
+     const auto space = fs::space(folder, ec);
+-    if (!ec && space.available < expected + (16ull << 20)) { close(stream); error = "not enough free space"; return false; }
++    constexpr uint64_t kMargin = 16ull << 20;
++    if (!ec && (space.available < kMargin || expected > space.available - kMargin)) { error = "not enough free space"; return false; }
+   }
+   const fs::path part = folder / (name + ".part");
+   std::FILE* file = std::fopen(part.c_str(), "wb");
+-  if (!file) { close(stream); error = "could not write " + part.string(); return false; }
++  if (!file) { error = "could not write " + part.string(); return false; }
+   uint64_t written = 0, reported = 0;
+   bool good = true;
+   const auto write = [&](const uint8_t* data, size_t size) {
+@@ -305,6 +430,19 @@
+     written += size;
+     if (progress && written - reported >= (256u << 10)) { reported = written; progress(written, expected); }
+   };
++#if XE_PLATFORM_PS5
++  bool clean_eof = false;
++  while (good) {
++    const int got = request.Read(block.data(), block.size());
++    if (got <= 0) {
++      clean_eof = got == 0;
++      break;
++    }
++    if (expected && uint64_t(got) > expected - written) break;
++    write(block.data(), size_t(got));
++  }
++  const bool complete_body = clean_eof && (!expected || written == expected);
++#else
+   enum { kSize, kData, kEnd, kDone };
+   int state = kSize;
+   std::string line;
+@@ -336,9 +474,10 @@
+     if (got <= 0) break;
+     feed(block.data(), size_t(got));
+   }
+-  close(stream);
+-  std::fclose(file);
+-  const bool complete = good && written >= 0x1000 && (chunked ? state == kDone : (!expected || written == expected));
++  const bool complete_body = chunked ? state == kDone : (!expected || written == expected);
++#endif
++  if (std::fclose(file) != 0) good = false;
++  const bool complete = good && written >= 0x1000 && complete_body;
+   bool package = false;
+   if (complete) {
+     if (std::FILE* check = std::fopen(part.c_str(), "rb")) {
+@@ -555,6 +694,13 @@
+ std::string ReadIsoTitleId(const fs::path& iso) { return ReadIsoField(iso, 12); }
+ std::string ReadZarTitleId(const fs::path& zar) { return ReadZarField(zar, 12); }
+ 
++#if XE_PLATFORM_PS5
++bool DownloadCommunityPatchArchive(std::vector<uint8_t>& body, std::string& error) {
++  return GetHttps("codeload.github.com", "/xenia-canary/game-patches/tar.gz/refs/heads/main",
++                  body, error);
++}
++#endif
++
+ fs::path CoverFile(const std::string& title_id) {
+ #if XE_PLATFORM_PS5
+   const fs::path folder = "/download0/xbox360ps5/covers";
+@@ -594,7 +740,7 @@
+     set(Tr("Baixando capas: ") + std::to_string(n + 1) + Tr(" de ") + std::to_string(title_ids.size()));
+     std::vector<uint8_t> info, image;
+     std::string why;
+-    if (!HttpGet("/Resources/Lib/CoverInfo.php?titleid=" + id, info, why)) {
++    if (!GetXboxUnity("/Resources/Lib/CoverInfo.php?titleid=" + id, info, why)) {
+       ++failed;
+       problem = why;
+       // Without a connection, the rest would fail the same way.
+@@ -603,7 +749,7 @@
+     }
+     const std::string cover = ChooseCover(std::string(info.begin(), info.end()));
+     if (cover.empty()) { ++missing; continue; }
+-    if (!HttpGet("/Resources/Lib/Cover.php?size=large&cid=" + cover, image, why) || image.size() < 4 ||
++    if (!GetXboxUnity("/Resources/Lib/Cover.php?size=large&cid=" + cover, image, why) || image.size() < 4 ||
+         !((image[0] == 0xFF && image[1] == 0xD8) || (image[0] == 0x89 && image[1] == 'P'))) {
+       ++failed;
+       problem = why.empty() ? Tr("imagem inválida") : why;
+@@ -668,7 +814,7 @@
+     if (media.empty()) { ++unknown; continue; }
+     std::vector<uint8_t> info;
+     std::string why;
+-    if (!HttpGet("/Resources/Lib/TitleUpdateInfo.php?titleid=" + game.title_id, info, why)) {
++    if (!GetXboxUnity("/Resources/Lib/TitleUpdateInfo.php?titleid=" + game.title_id, info, why)) {
+       ++failed;
+       problem = why;
+       if (NoConnection(why)) break;
+--- a/src/game_patches.cpp
++++ b/src/game_patches.cpp
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "xbox360ps5/game_patches.hpp"
++#include "xbox360ps5/covers.hpp"
++#include "xbox360ps5/i18n.hpp"
+ #include "xbox360ps5/patch_runtime.hpp"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/platform.h"
+@@ -9,12 +11,20 @@
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/memory.h"
+ #include <algorithm>
++#include <charconv>
++#include <functional>
++#include <iterator>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <sstream>
++#include <string_view>
++#include <unordered_set>
++#if XE_PLATFORM_PS5
++#include "third_party/zlib-ng/zlib-ng.h"
++#endif
+ #define XXH_INLINE_ALL
+ #include "third_party/xxhash/xxhash.h"
+ namespace xbox360ps5 {
+@@ -23,9 +33,17 @@
+ uint64_t last_hash = 0;
+ int last_applied = 0;
+ 
++fs::path CommunityPatchFolder() {
++#if XE_PLATFORM_PS5
++  return "/download0/xbox360ps5/patches/community";
++#else
++  return fs::temp_directory_path() / "xbox360ps5-patches" / "community";
++#endif
++}
++
+ std::vector<fs::path> PatchFolders() {
+ #if XE_PLATFORM_PS5
+-  return {"/download0/xbox360ps5/patches", "/app0/assets/patches"};
++  return {"/download0/xbox360ps5/patches", "/app0/assets/patches", CommunityPatchFolder()};
+ #else
+   std::vector<fs::path> folders{"assets/patches", "patches"};
+   if (const char* folder = std::getenv("XBOX360PS5_PATCHES")) folders.insert(folders.begin(), folder);
+@@ -132,9 +150,8 @@
+ }
+ }
+ 
+-bool ReadPatchFile(const std::string& path, PatchFile& file) {
+-  std::ifstream input(path);
+-  if (!input) return false;
++namespace {
++bool ParsePatchFile(std::istream& input, const std::string& path, PatchFile& file) {
+   file = {};
+   file.file = path;
+   std::string section, type, line;
+@@ -200,6 +217,12 @@
+   finish_write();
+   return file.title_id != 0 && !file.patches.empty();
+ }
++}  // namespace
++
++bool ReadPatchFile(const std::string& path, PatchFile& file) {
++  std::ifstream input(path);
++  return input && ParsePatchFile(input, path, file);
++}
+ 
+ std::vector<PatchFile> LoadPatchFiles(uint32_t title_id) {
+   std::vector<PatchFile> files;
+@@ -214,7 +237,10 @@
+       std::transform(start.begin(), start.end(), start.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+       if (start != prefix) continue;
+       PatchFile file;
+-      if (ReadPatchFile(at->path().string(), file) && file.title_id == title_id) files.push_back(std::move(file));
++      if (!ReadPatchFile(at->path().string(), file) || file.title_id != title_id) continue;
++      if (folder == CommunityPatchFolder())
++        for (auto& patch : file.patches) patch.enabled = false;
++      files.push_back(std::move(file));
+     }
+   }
+   // The user's choices: one "1|name" or "0|name" per line.
+@@ -241,6 +267,211 @@
+   lines.push_back(std::string(enabled ? "1|" : "0|") + name);
+   std::ofstream output(path, std::ios::trunc);
+   for (const auto& line : lines) output << line << "\n";
++}
++
++namespace {
++#if XE_PLATFORM_PS5
++constexpr size_t kTarBlock = 512;
++constexpr size_t kMaxPatchSize = 256 << 10;
++
++bool UnpackPatchArchive(const std::vector<uint8_t>& compressed, std::vector<uint8_t>& tar) {
++  if (compressed.empty()) return false;
++  tar.resize(8u << 20);
++  zng_stream stream{};
++  stream.next_in = compressed.data();
++  stream.avail_in = uint32_t(compressed.size());
++  stream.next_out = tar.data();
++  stream.avail_out = uint32_t(tar.size());
++  if (zng_inflateInit2(&stream, 15 + 16) != Z_OK) return false;  // gzip wrapper
++  const int result = zng_inflate(&stream, Z_FINISH);
++  zng_inflateEnd(&stream);
++  if (result != Z_STREAM_END || stream.avail_in != 0) return false;
++  tar.resize(stream.total_out);
++  return true;
++}
++
++// Only regular files immediately inside the repository's patches directory are
++// considered. Archive paths are never used as destinations.
++bool ReadPatchArchive(const std::vector<uint8_t>& tar,
++                      const std::function<void(std::string_view, std::string_view)>& visit) {
++  constexpr std::string_view folder = "game-patches-main/patches/";
++  for (size_t offset = 0; tar.size() - offset >= kTarBlock;) {
++    const auto* header = reinterpret_cast<const char*>(tar.data() + offset);
++    if (std::all_of(header, header + kTarBlock, [](char c) { return c == 0; }))
++      return offset > 0;
++    if (std::string_view(header + 257, 5) != "ustar") return false;
++    size_t size = 0;
++    for (size_t i = 124; i < 136 && header[i] != '\0' && header[i] != ' '; ++i) {
++      if (header[i] < '0' || header[i] > '7') return false;
++      size = size * 8 + unsigned(header[i] - '0');
++      if (size > tar.size()) return false;
++    }
++    offset += kTarBlock;
++    const size_t padded = (size + kTarBlock - 1) / kTarBlock * kTarBlock;
++    if (padded > tar.size() - offset) return false;
++    std::string path;
++    if (header[345]) {
++      path.assign(header + 345, strnlen(header + 345, 155));
++      path += '/';
++    }
++    path.append(header, strnlen(header, 100));
++    if ((header[156] == '0' || header[156] == '\0') && size && size <= kMaxPatchSize &&
++        path.starts_with(folder) && path.ends_with(".patch.toml")) {
++      const std::string_view name = std::string_view(path).substr(folder.size());
++      if (name.size() > 19 && !std::any_of(name.begin(), name.end(), [](unsigned char c) {
++            return c < 32 || c == 127 || c == '/' || c == '\\' || c == ':';
++          })) {
++        visit(name, {reinterpret_cast<const char*>(tar.data() + offset), size});
++      }
++    }
++    offset += padded;
++  }
++  return false;
++}
++
++bool SamePatchContent(const fs::path& path, std::string_view candidate) {
++  std::error_code error;
++  if (fs::file_size(path, error) != candidate.size() || error) return false;
++  std::ifstream in(path, std::ios::binary);
++  return in && std::equal(candidate.begin(), candidate.end(), std::istreambuf_iterator<char>(in),
++                          std::istreambuf_iterator<char>());
++}
++#endif
++}  // namespace
++
++CommunityPatchSearch::~CommunityPatchSearch() {
++  if (worker_.joinable()) worker_.join();
++}
++
++std::string CommunityPatchSearch::Status() const {
++  std::lock_guard lock(status_mutex_);
++  return status_;
++}
++
++void CommunityPatchSearch::SetStatus(std::string status) {
++  std::lock_guard lock(status_mutex_);
++  status_ = std::move(status);
++}
++
++void CommunityPatchSearch::Search(std::vector<uint32_t> title_ids) {
++  if (busy_) return;
++  if (worker_.joinable()) worker_.join();
++  ready_ = false;
++  if (title_ids.empty()) {
++    SetStatus(Tr("Nenhum jogo identificado para buscar."));
++    return;
++  }
++  SetStatus(Tr("Buscando patches da comunidade do Xenia Canary..."));
++  busy_ = true;
++  worker_ = std::thread([this, title_ids = std::move(title_ids)]() mutable {
++    Find(std::move(title_ids));
++    busy_ = false;
++  });
++}
++
++void CommunityPatchSearch::Find(std::vector<uint32_t> title_ids) {
++  offers_.clear();
++#if XE_PLATFORM_PS5
++  const std::unordered_set<uint32_t> titles(title_ids.begin(), title_ids.end());
++  std::unordered_set<uint32_t> matched, available;
++  std::unordered_set<std::string> seen;
++  std::vector<uint8_t> compressed, tar;
++  std::string error;
++  if (!DownloadCommunityPatchArchive(compressed, error)) {
++    SetStatus(Tr("Falha na busca de patches: ") + error);
++    return;
++  }
++  const auto folders = PatchFolders();
++  if (!UnpackPatchArchive(compressed, tar) || !ReadPatchArchive(tar, [&](std::string_view name, std::string_view content) {
++        uint32_t title_id = 0;
++        const auto end = name.data() + 8;
++        const auto [next, result] = std::from_chars(name.data(), end, title_id, 16);
++        if (result != std::errc{} || next != end || !titles.count(title_id)) return;
++        const std::string filename(name);
++        if (!seen.insert(filename).second) return;
++        std::string text(content);
++        std::istringstream input(text);
++        PatchFile file;
++        if (!ParsePatchFile(input, filename, file) || file.title_id != title_id ||
++            std::none_of(file.hashes.begin(), file.hashes.end(), [](uint64_t hash) { return hash != 0; }) ||
++            std::none_of(file.patches.begin(), file.patches.end(), [](const GamePatch& p) {
++              return !p.name.empty() && !p.writes.empty();
++            })) return;
++        matched.insert(title_id);
++        if (std::any_of(folders.begin(), folders.end(), [&](const fs::path& dir) {
++              return SamePatchContent(dir / filename, text);
++            })) return;
++        available.insert(title_id);
++        offers_.push_back({filename, std::move(text)});
++      })) {
++    offers_.clear();
++    SetStatus(Tr("Não foi possível ler o pacote de patches."));
++    return;
++  }
++  ready_ = !offers_.empty();
++  if (matched.empty()) {
++    SetStatus(Tr("Nenhum patch da comunidade encontrado para sua biblioteca."));
++  } else if (offers_.empty()) {
++    SetStatus(Tr("Os patches da sua biblioteca já estão atualizados."));
++  } else {
++    SetStatus(std::to_string(offers_.size()) + Tr(" arquivos de patch para ") +
++              std::to_string(available.size()) + Tr(" jogos. Pressione X para importar."));
++  }
++#else
++  (void)title_ids;
++  SetStatus(Tr("Community patch downloads are available on PS5."));
++#endif
++}
++
++void CommunityPatchSearch::Install() {
++  if (!ReadyToInstall()) return;
++  if (worker_.joinable()) worker_.join();
++  SetStatus(Tr("Importando patches da comunidade..."));
++  busy_ = true;
++  worker_ = std::thread([this] {
++    InstallOffers();
++    busy_ = false;
++  });
++}
++
++void CommunityPatchSearch::InstallOffers() {
++  const auto folder = CommunityPatchFolder();
++  std::error_code error;
++  fs::create_directories(folder, error);
++  if (error) {
++    SetStatus(Tr("Não foi possível abrir a pasta de patches da comunidade."));
++    return;
++  }
++  size_t imported = 0;
++  auto failed = offers_.begin();
++  for (auto it = offers_.begin(); it != offers_.end(); ++it) {
++    const auto destination = folder / it->name;
++    const auto partial = folder / (it->name + ".part");
++    fs::remove(partial, error);
++    bool saved = false;
++    if (!error) {
++      std::ofstream file(partial, std::ios::binary | std::ios::trunc);
++      file.write(it->content.data(), std::streamsize(it->content.size()));
++      file.close();
++      if (file) {
++        fs::rename(partial, destination, error);
++        saved = !error;
++      }
++    }
++    if (saved) {
++      ++imported;
++    } else {
++      fs::remove(partial, error);
++      if (failed != it) *failed = std::move(*it);
++      ++failed;
++    }
++  }
++  offers_.erase(failed, offers_.end());
++  ready_ = !offers_.empty();
++  std::string text = std::to_string(imported) + Tr(" arquivos de patch da comunidade importados.");
++  if (ready_) text += " " + std::to_string(offers_.size()) + Tr(" falharam. Pressione X para tentar de novo.");
++  SetStatus(std::move(text));
++  if (imported) installed_ = true;
+ }
+ 
+ namespace {
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -14,6 +14,7 @@
+ #include "xbox360ps5/gpu_diagnostics.hpp"
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
++#include <charconv>
+ #include <algorithm>
+ #include <cctype>
+ #include <cmath>
+@@ -1347,6 +1348,30 @@
+   XELOGW("Launcher: created PS5 home tile {} for '{}' ({})", tile_id, game->name, game->path.string());
+ }
+ 
++namespace {
++enum HubRow {
++  kHubProfile, kHubLanguage, kHubCovers, kHubUpdates, kHubCommunityPatches,
++  kHubGamePaths, kHubRescan, kHubSaves, kHubRestore, kHubCredits, kHubRestart,
++  kHubRowCount,
++};
++}  // namespace
++
++void Launcher::CommunityPatchAction() {
++  if (community_patches_.ReadyToInstall()) {
++    community_patches_.Install();
++    return;
++  }
++  std::vector<uint32_t> titles;
++  for (const auto& game : games_) {
++    if (game.title_id.size() != 8) continue;
++    const auto* end = game.title_id.data() + game.title_id.size();
++    uint32_t id = 0;
++    const auto [next, result] = std::from_chars(game.title_id.data(), end, id, 16);
++    if (result == std::errc{} && next == end && id) titles.push_back(id);
++  }
++  community_patches_.Search(std::move(titles));
++}
++
+ void Launcher::BulkUpdateAction() {
+   if (game_updates_.Busy() || bulk_updates_.Busy()) return;
+   if (bulk_updates_.ReadyToInstall()) {
+@@ -1860,15 +1885,13 @@
+         break;
+       }
+ 
+-      // Tab 6: Hub (Profile, Language, Covers, Updates, Folders, Scan, Saves, Restore, Credits, Restart)
+-      const int hub_rows = 10;
+-      if (key == Key::up) settings_row_ = (settings_row_ + hub_rows - 1) % hub_rows;
+-      if (key == Key::down) settings_row_ = (settings_row_ + 1) % hub_rows;
++      if (key == Key::up) settings_row_ = (settings_row_ + kHubRowCount - 1) % kHubRowCount;
++      if (key == Key::down) settings_row_ = (settings_row_ + 1) % kHubRowCount;
+       if (key == Key::left || key == Key::right || key == Key::cross) {
+         const int step = key == Key::left ? -1 : 1;
+-        if (settings_row_ == 0) {
++        if (settings_row_ == kHubProfile) {
+           if (key == Key::cross) { RefreshProfiles(); mode_ = Mode::profiles; profile_row_ = 0; }
+-        } else if (settings_row_ == 1) {
++        } else if (settings_row_ == kHubLanguage) {
+           const int total = int(std::size(kLanguages));
+           int index = 0;
+           for (int n = 0; n < total; ++n) if (kLanguages[n].id == settings_.interface_language) index = n;
+@@ -1876,18 +1899,19 @@
+           settings_.interface_language = settings_.language;
+           settings_.Apply();
+           settings_changed_ = true;
+-        } else if (settings_row_ == 2 && key == Key::cross) StartCoverDownload();
+-        else if (settings_row_ == 3 && key == Key::cross) BulkUpdateAction();
+-        else if (settings_row_ == 4 && key == Key::cross) { mode_ = Mode::paths; path_row_ = 0; path_panel_ = PathPanel::games; path_error_.clear(); }
+-        else if (settings_row_ == 5 && key == Key::cross) RefreshLibrary(false);
+-        else if (settings_row_ == 6 && key == Key::cross) { RefreshSaves(); mode_ = Mode::saves; }
+-        else if (settings_row_ == 7 && key == Key::cross) {
++        } else if (settings_row_ == kHubCovers && key == Key::cross) StartCoverDownload();
++        else if (settings_row_ == kHubUpdates && key == Key::cross) BulkUpdateAction();
++        else if (settings_row_ == kHubCommunityPatches && key == Key::cross) CommunityPatchAction();
++        else if (settings_row_ == kHubGamePaths && key == Key::cross) { mode_ = Mode::paths; path_row_ = 0; path_panel_ = PathPanel::games; path_error_.clear(); }
++        else if (settings_row_ == kHubRescan && key == Key::cross) RefreshLibrary(false);
++        else if (settings_row_ == kHubSaves && key == Key::cross) { RefreshSaves(); mode_ = Mode::saves; }
++        else if (settings_row_ == kHubRestore && key == Key::cross) {
+           for (const auto& option : Options()) settings_.*option.field = option.recommended;
+           settings_.Save();
+           settings_.Apply();
+           restored_ = true;
+-        } else if (settings_row_ == 8 && key == Key::cross) { credits_scroll_ = 0; mode_ = Mode::credits; }
+-        else if (settings_row_ == 9 && key == Key::cross) { settings_.Save(); restart_ = true; }
++        } else if (settings_row_ == kHubCredits && key == Key::cross) { credits_scroll_ = 0; mode_ = Mode::credits; }
++        else if (settings_row_ == kHubRestart && key == Key::cross) { settings_.Save(); restart_ = true; }
+       }
+       if (key == Key::up || key == Key::down) { restored_ = false; scan_result_.clear(); }
+       if (key == Key::circle || key == Key::square) CloseSettings();
+@@ -2314,6 +2338,11 @@
+   }
+   time_ += dt;
+   intro_ = std::min(1.0f, intro_ + dt / 0.45f);
++  if (community_patches_.TakeInstalled()) {
++    SelectionChanged();
++    notice_ = community_patches_.Status();
++    notice_until_ = time_ + 8.0f;
++  }
+   // Downloaded covers show up as soon as the download ends.
+   if (covers_.TakeFinished() && loading_.empty()) Scan();
+   // Missing covers are fetched as soon as the shelf shows.
+@@ -3684,15 +3713,19 @@
+       {Tr("Baixar capas"), covers_.Busy() ? Tr("Baixando...") : "", Tr("Baixa do XboxUnity (o mesmo serviço do Aurora) as capas dos jogos que ainda não têm uma. Precisa de internet no PS5. Uma imagem cover.jpg na pasta do jogo sempre tem prioridade.")},
+       {Tr("Search game updates"), bulk_updates_.Busy() ? Tr("Working...") : bulk_updates_.ReadyToInstall() ? Tr("Press to install") : "",
+        Tr("Searches XboxUnity for Title Updates for every game in your library. Press once to search; if updates are found, press again to download and install them. Needs internet on the PS5. Updates apply the next time a game starts.")},
++      {Tr("Buscar patches da comunidade"),
++       community_patches_.Busy() ? Tr("Working...") : community_patches_.ReadyToInstall() ? Tr("Pressione para importar") : "",
++       Tr("Busca no Xenia Canary patches para a biblioteca. Pressione X novamente para importar e ative os patches na aba de cada jogo.")},
+       {Tr("Pastas de jogos"), std::to_string(settings_.game_paths.size()), Tr("Adicione várias pastas, inclusive em dispositivos externos. Pastas desconectadas continuam salvas. Apenas locais acessíveis ao aplicativo podem ser lidos.")},
+       {Tr("Atualizar lista de jogos"), scan_result_, Tr("Procura de novo os jogos, as capas e os patches nas pastas. Um jogo copiado para o console também aparece sozinho, alguns segundos depois do fim da cópia.")},
+       {Tr("Saves"), "", Tr("Veja os dados por jogo e o local de armazenamento. Perfis e conquistas são preservados junto com os saves.")},
+       {Tr("Restaurar o recomendado"), restored_ ? Tr("Feito") : "", Tr("Volta todas as opções de Vídeo, Ajustes finos, Áudio, Controles e Sistema para o valor recomendado. Os ajustes próprios de cada jogo não mudam.")},
+       {Tr("Credits"), "PX360", Tr("View full credits and acknowledgments for PX360 and all upstream open-source contributors.")},
+       {Tr("Reiniciar o emulador"), "", Tr("Fecha e abre o emulador de novo.")}};
+-  const int hub_row = std::clamp(settings_row_, 0, 9);
+-  for (int n = 0; n < 10; ++n) {
+-    const float y = 148.0f + n * 41.0f;
++  static_assert(std::size(rows) == kHubRowCount);
++  const int hub_row = std::clamp(settings_row_, 0, int(kHubRowCount) - 1);
++  for (int n = 0; n < kHubRowCount; ++n) {
++    const float y = 148.0f + n * 38.0f;
+     const bool focused = (n == hub_row);
+     c.Fill(content_x, y, content_w, 36, focused ? kSurfaceHigh : kSurface, focused ? 1.0f : 0.68f, 10);
+     if (focused) c.Edge(content_x, y, content_w, 36, kAccent, 0.95f, 10, 2.0f);
+@@ -3705,9 +3738,13 @@
+   c.Wrapped(rows[hub_row].about, content_x + 22, 590, 20, kBody, content_w - 44);
+   c.list->PopClipRect();
+   const std::string covers = covers_.Status();
+-  if (hub_row == 2 && !covers.empty()) c.Text(covers, content_x + 22, 682, 19, kAccent, 1.0f, 0, content_w - 44);
++  if (hub_row == kHubCovers && !covers.empty()) c.Text(covers, content_x + 22, 682, 19, kAccent, 1.0f, 0, content_w - 44);
+   const std::string updates = bulk_updates_.Status();
+-  if (hub_row == 3 && !updates.empty()) c.Wrapped(updates, content_x + 22, 676, 19, kAccent, content_w - 44);
++  if (hub_row == kHubUpdates && !updates.empty()) c.Wrapped(updates, content_x + 22, 676, 19, kAccent, content_w - 44);
++  if (hub_row == kHubCommunityPatches) {
++    const auto status = community_patches_.Status();
++    if (!status.empty()) c.Wrapped(status, content_x + 22, 676, 19, kAccent, content_w - 44);
++  }
+   c.Fill(content_x, 730, content_w, 246, kSurface, 0.72f, 14);
+   c.Edge(content_x, 730, content_w, 246, kWhite, 0.07f, 14, 1.0f);
+   if (web_qr_.size) {
