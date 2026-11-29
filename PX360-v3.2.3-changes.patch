@@ -1,0 +1,1528 @@
+diff --git a/.deps/xenia-canary/src/xenia/cpu/xex_module.cc b/.deps/xenia-canary/src/xenia/cpu/xex_module.cc
+index c5cff3a..dd0ce1b 100644
+--- a/.deps/xenia-canary/src/xenia/cpu/xex_module.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/xex_module.cc
+@@ -1530,12 +1530,23 @@ void XexModule::PrecompileKnownFunctions() {
+   const auto t0 = std::chrono::steady_clock::now();
+   uint32_t compiled = 0;
+   bool budget_exhausted = false;
++#if XE_PLATFORM_PS5
++  // These titles have large warm caches. A short budget moves thousands
++  // of known function compilations into the first race or battle.
++  const auto* execution_info = opt_execution_info();
++  const uint32_t title_id = execution_info ? uint32_t(execution_info->title_id) : 0;
++  constexpr uint32_t kBurnoutRevengeTitleId = 0x454107DC;
++  constexpr uint32_t kBayonettaTitleId = 0x53450813;
++  const auto budget = std::chrono::milliseconds(
++      title_id == kBurnoutRevengeTitleId || title_id == kBayonettaTitleId
++          ? 2000
++          : 250);
++#endif
+   for (uint32_t i = 0; i < end; i++) {
+ #if XE_PLATFORM_PS5
+     // Bound warm-start work. Any remaining functions compile on demand.
+     if (((i & 255) == 0 || flags[i].was_resolved) &&
+-        std::chrono::steady_clock::now() - t0 >=
+-            std::chrono::milliseconds(250)) {
++        std::chrono::steady_clock::now() - t0 >= budget) {
+       budget_exhausted = true;
+       break;
+     }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc
+index b03078e..0aa7861 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc
+@@ -1597,6 +1597,15 @@ PrimitiveProcessor::CacheTransaction::~CacheTransaction() {
+ 
+ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
+     uint32_t physical_address_start, uint32_t length, bool exact_range) {
++  auto global_lock = global_critical_region_.Acquire();
++  return MemoryInvalidationCallbackLocked(global_lock, physical_address_start,
++                                          length, exact_range);
++}
++
++std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallbackLocked(
++    const global_unique_lock_type& global_lock, uint32_t physical_address_start,
++    uint32_t length, bool exact_range) {
++  assert_true(global_lock.owns_lock());
+   if (length == 0 || physical_address_start >= SharedMemory::kBufferSize) {
+     return std::make_pair(uint32_t(0), UINT32_MAX);
+   }
+@@ -1619,7 +1628,6 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
+   uint32_t bucket_l1_bits_index_last = bucket_index_last >> 6;
+   uint32_t bucket_l2_bits_index_first = bucket_index_first >> 12;
+   uint32_t bucket_l2_bits_index_last = bucket_index_last >> 12;
+-  auto global_lock = global_critical_region_.Acquire();
+   for (uint32_t bucket_l2_bits_index = bucket_l2_bits_index_first;
+        bucket_l2_bits_index <= bucket_l2_bits_index_last;
+        ++bucket_l2_bits_index) {
+@@ -1755,10 +1763,11 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
+ 
+ std::pair<uint32_t, uint32_t>
+ PrimitiveProcessor::MemoryInvalidationCallbackThunk(
+-    void* context_ptr, uint32_t physical_address_start, uint32_t length,
+-    bool exact_range) {
++    const global_unique_lock_type& global_lock, void* context_ptr,
++    uint32_t physical_address_start, uint32_t length, bool exact_range) {
+   return reinterpret_cast<PrimitiveProcessor*>(context_ptr)
+-      ->MemoryInvalidationCallback(physical_address_start, length, exact_range);
++      ->MemoryInvalidationCallbackLocked(global_lock, physical_address_start,
++                                         length, exact_range);
+ }
+ 
+ }  // namespace gpu
+diff --git a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h
+index c96d456..53e7c0f 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h
+@@ -942,9 +942,12 @@ class PrimitiveProcessor {
+   // Huge, so it's the last in the class.
+   // Modified by both the processor and the invalidation callback.
+   size_t cache_bucket_first_entries_[kCacheBucketCount];
++  std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackLocked(
++      const global_unique_lock_type& global_lock, uint32_t physical_address_start,
++      uint32_t length, bool exact_range);
+   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
+-      void* context_ptr, uint32_t physical_address_start, uint32_t length,
+-      bool exact_range);
++      const global_unique_lock_type& global_lock, void* context_ptr,
++      uint32_t physical_address_start, uint32_t length, bool exact_range);
+ };
+ 
+ }  // namespace gpu
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+index 880928f..d26ac71 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+@@ -88,6 +88,7 @@ bool SharedMemory::InitializeCommon() {
+   unwatched_bits_.assign(num_system_page_flags_, 0);
+   unwatched_seen_bits_.assign(num_system_page_flags_, 0);
+   pinned_bits_.assign(num_system_page_flags_, 0);
++  neighbor_invalidated_bits_.assign(num_system_page_flags_, 0);
+   watch_refcount_.assign(kBufferSize >> page_size_log2_, 0);
+   block_alloc_fixed_epoch_.assign(num_system_page_flags_, UINT64_MAX);
+ #endif
+@@ -122,6 +123,8 @@ constexpr uint8_t kHeatToUnwatch = 2;
+ // so actively written pools stay unwatched while static pages cool back
+ // to zero-hash lock-free valid mode twice as fast.
+ constexpr uint8_t kHeatWhenUnwatched = 16;
++constexpr uint16_t kColdUnitChecks = 512;
++constexpr uint16_t kStableSiblingChecks = 256;
+ inline bool UnitBit(const std::vector<uint64_t>& bits, uint32_t unit) {
+   return (__atomic_load_n(&bits[unit >> 6], __ATOMIC_RELAXED) >> (unit & 63)) &
+          1;
+@@ -157,10 +160,17 @@ bool SharedMemory::HasAnyUnwatchedPage(uint32_t start, uint32_t length) const {
+     return false;
+   }
+   length = std::min(length, kBufferSize - start);
+-  const uint32_t page_first = start >> page_size_log2_;
+-  const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+-  return xbox360ps5::gpu_diag::RangeBitsAnySet(unwatched_bits_.data(),
+-                                               page_first, page_last);
++  const uint32_t first = start >> page_size_log2_;
++  const uint32_t last = (start + length - 1) >> page_size_log2_;
++  for (uint32_t block = first >> 6; block <= (last >> 6); ++block) {
++    const uint32_t low = std::max(first, block << 6) & 63;
++    const uint32_t high = std::min(last, (block << 6) + 63) & 63;
++    const uint64_t mask = (UINT64_MAX << low) & (UINT64_MAX >> (63 - high));
++    if (__atomic_load_n(&unwatched_bits_[block], __ATOMIC_ACQUIRE) & mask) {
++      return true;
++    }
++  }
++  return false;
+ }
+ 
+ bool SharedMemory::IsRangePinned(uint32_t start, uint32_t length) const {
+@@ -396,14 +406,12 @@ unsigned int SharedMemory::FilterUnwatched(
+         if (dirty_mask == 0) {
+           upload = false;
+           ++unwatched_skips_;
+-          // Cost-aware adaptive cooling: if an unwatched unit has gone 512+
+-          // unchanged hashes without a CPU write (~75-100 us of hashing, more
+-          // than a full PS5 write-fault cycle), demote it back to zero-hash
+-          // lock-free valid mode.
++          // Reconsider stable units at intervals. Keeping their streak lets
++          // neighboring units cool together once each has stopped changing.
+           uint16_t skips = __atomic_load_n(&unit_skips_[unit], __ATOMIC_RELAXED);
+           if (skips < UINT16_MAX) {
+             __atomic_store_n(&unit_skips_[unit], ++skips, __ATOMIC_RELAXED);
+-            if (skips == 512) {
++            if (skips % kColdUnitChecks == 0) {
+               unwatched_demote_.push_back(unit);
+             }
+           }
+@@ -412,14 +420,9 @@ unsigned int SharedMemory::FilterUnwatched(
+           // bytes different from this hash, and the next request uploads.
+           unit_dirty_subchunks_[unit] = dirty_mask;
+           SetUnitBit(unwatched_seen_bits_, unit);
+-          const uint16_t skips = __atomic_load_n(&unit_skips_[unit], __ATOMIC_RELAXED);
+           __atomic_store_n(&unit_skips_[unit], uint16_t(0), __ATOMIC_RELAXED);
+-          if (skips < 256) {
+-            __atomic_store_n(&unit_heat_[unit], kHeatWhenUnwatched,
+-                             __ATOMIC_RELAXED);
+-          } else {
+-            unwatched_demote_.push_back(unit);
+-          }
++          __atomic_store_n(&unit_heat_[unit], kHeatWhenUnwatched,
++                           __ATOMIC_RELAXED);
+           ++unwatched_uploads_;
+         }
+       }
+@@ -438,35 +441,39 @@ unsigned int SharedMemory::FilterUnwatched(
+   }
+   if (!unwatched_demote_.empty()) {
+     auto global_lock = global_critical_region_.Acquire();
++    // Protection rounds to 16 KiB even though uploads are 4 KiB units.
++    const uint32_t units_per_host_page =
++        std::max(1u, uint32_t(xe::memory::page_size()) >> page_size_log2_);
+     for (const uint32_t unit : unwatched_demote_) {
+-      if (!UnitBit(unwatched_bits_, unit)) {
++      if (!UnitBit(unwatched_bits_, unit) ||
++          __atomic_load_n(&unit_skips_[unit], __ATOMIC_RELAXED) <
++              kColdUnitChecks) {
+         continue;
+       }
+-      // PS5X360 v1.7.0-canary: PS5 mprotect granularity is 16 KiB
+-      // (4 upload units). Never re-arm mprotect(RO) on a cold 4 KiB
+-      // unit while a sibling in the same 16 KiB host page is actively
+-      // unwatched, or writes to the sibling will fault every frame.
+-      const uint32_t host_base = unit & ~uint32_t(3);
+-      bool active_sibling = false;
+-      for (uint32_t s = host_base; s < host_base + 4; ++s) {
+-        if (s != unit && UnitBit(unwatched_bits_, s) &&
+-            __atomic_load_n(&unit_skips_[s], __ATOMIC_RELAXED) < 256) {
+-          active_sibling = true;
++      const uint32_t first = unit & ~(units_per_host_page - 1);
++      const uint32_t end =
++          std::min(first + units_per_host_page, uint32_t(unit_skips_.size()));
++      bool stable = true;
++      for (uint32_t sibling = first; sibling < end; ++sibling) {
++        if (UnitBit(unwatched_bits_, sibling) &&
++            __atomic_load_n(&unit_skips_[sibling], __ATOMIC_RELAXED) <
++                kStableSiblingChecks) {
++          stable = false;
+           break;
+         }
+       }
+-      if (active_sibling) {
+-        // Keep >= 3 so this cold sibling stays on the fast single-pass 4 KiB
+-        // hash instead of falling back into 4x1 KiB sub-chunk hashing.
+-        __atomic_store_n(&unit_skips_[unit], uint16_t(16), __ATOMIC_RELAXED);
+-        continue;
++      if (!stable) continue;
++      // The units stay invalid until their next watched upload. This preserves
++      // write notifications and never reuses a hash as proof of validity.
++      for (uint32_t sibling = first; sibling < end; ++sibling) {
++        if (!UnitBit(unwatched_bits_, sibling)) continue;
++        ClearUnitBit(unwatched_bits_, sibling);
++        ClearUnitBit(unwatched_seen_bits_, sibling);
++        __atomic_store_n(&unit_heat_[sibling], uint8_t(0), __ATOMIC_RELAXED);
++        __atomic_store_n(&unit_skips_[sibling], uint16_t(0), __ATOMIC_RELAXED);
++        __atomic_store_n(&unit_cooldown_[sibling], uint8_t(4), __ATOMIC_RELAXED);
++        unwatched_cooled_.fetch_add(1, std::memory_order_relaxed);
+       }
+-      ClearUnitBit(unwatched_bits_, unit);
+-      ClearUnitBit(unwatched_seen_bits_, unit);
+-      __atomic_store_n(&unit_heat_[unit], 0, __ATOMIC_RELAXED);
+-      __atomic_store_n(&unit_skips_[unit], uint16_t(0), __ATOMIC_RELAXED);
+-      __atomic_store_n(&unit_cooldown_[unit], uint8_t(4), __ATOMIC_RELAXED);
+-      unwatched_cooled_.fetch_add(1, std::memory_order_relaxed);
+     }
+   }
+   const uint64_t hash_ns = xe::Clock::QueryHostTickCount() - hash_start_ns;
+@@ -624,6 +631,7 @@ void SharedMemory::ClearCache() {
+     std::fill(unwatched_seen_bits_.begin(), unwatched_seen_bits_.end(),
+               uint64_t(0));
+     std::fill(pinned_bits_.begin(), pinned_bits_.end(), uint64_t(0));
++    std::fill(neighbor_invalidated_bits_.begin(), neighbor_invalidated_bits_.end(), 0);
+     std::fill(watch_refcount_.begin(), watch_refcount_.end(), uint16_t(0));
+     std::fill(unit_dirty_subchunks_.begin(), unit_dirty_subchunks_.end(),
+               uint8_t(0x0F));
+@@ -777,17 +785,23 @@ void SharedMemory::UnwatchMemoryRange(WatchHandle handle) {
+ 
+ void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last,
+                                bool invalidated_by_gpu) {
+-  uint32_t address_first = page_first << page_size_log2_;
+-  uint32_t address_last =
+-      (page_last << page_size_log2_) + ((1 << page_size_log2_) - 1);
+-  uint32_t bucket_first = address_first >> kWatchBucketSizeLog2;
+-  uint32_t bucket_last = address_last >> kWatchBucketSizeLog2;
+-
+ #if XE_PLATFORM_PS5
+   xbox360ps5::gpu_diag::LockSiteScope lock_site(
+       xbox360ps5::gpu_diag::LockSite::watch_callbacks);
+ #endif
+   auto global_lock = global_critical_region_.Acquire();
++  FireWatchesLocked(global_lock, page_first, page_last, invalidated_by_gpu);
++}
++
++void SharedMemory::FireWatchesLocked(const global_unique_lock_type& global_lock,
++                                     uint32_t page_first, uint32_t page_last,
++                                     bool invalidated_by_gpu) {
++  assert_true(global_lock.owns_lock());
++  uint32_t address_first = page_first << page_size_log2_;
++  uint32_t address_last =
++      (page_last << page_size_log2_) + ((1 << page_size_log2_) - 1);
++  uint32_t bucket_first = address_first >> kWatchBucketSizeLog2;
++  uint32_t bucket_last = address_last >> kWatchBucketSizeLog2;
+ 
+   // Fire global watches.
+   for (const auto global_watch : global_watches_) {
+@@ -852,7 +866,8 @@ bool SharedMemory::AllocateSparseHostGpuMemoryRange(
+ }
+ 
+ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
+-                                  bool written_by_gpu) {
++                                  bool written_by_gpu,
++                                  [[maybe_unused]] UploadPageState* upload_pages) {
+   if (length == 0 || start >= kBufferSize) {
+     return;
+   }
+@@ -920,6 +935,24 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
+ #endif
+       // SystemPageFlagsBlock& block = system_page_flags_[i];
+ #if XE_PLATFORM_PS5
++      if (xbox360ps5::gpu_diag::reuse_neighbor_uploads.load(
++              std::memory_order_relaxed)) {
++        const uint32_t first = std::max(valid_page_first, i << 6);
++        const uint32_t last_page = std::min(valid_page_last, (i << 6) + 63);
++        const uint64_t low = UINT64_MAX << (first & 63);
++        const uint64_t high = UINT64_MAX >> (63 - (last_page & 63));
++        if (upload_pages && !written_by_gpu) {
++          const uint64_t neighbors = neighbor_invalidated_bits_[i];
++          for (uint32_t page = first; page <= last_page; ++page) {
++            const uint64_t bit = uint64_t(1) << (page & 63);
++            upload_pages[page - valid_page_first] =
++                !(valid_bits & bit) ? UploadPageState::kUntracked
++                : (neighbors & bit) ? UploadPageState::kNeighborInvalidated
++                                    : UploadPageState::kWatched;
++          }
++        }
++        neighbor_invalidated_bits_[i] &= ~(low & high);
++      }
+       const uint64_t prev_valid = __atomic_fetch_or(
+           &system_page_flags_valid_[i], valid_bits, __ATOMIC_RELEASE);
+       if ((prev_valid & valid_bits) != valid_bits) {
+@@ -963,8 +996,8 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
+           } else if (run_start != UINT32_MAX) {
+             xbox360ps5::gpu_diag::watch_arms_shared.fetch_add(
+                 1, std::memory_order_relaxed);
+-            memory().EnablePhysicalMemoryAccessCallbacks(
+-                run_start << page_size_log2_,
++            memory().EnablePhysicalMemoryAccessCallbacksLocked(
++                global_lock, run_start << page_size_log2_,
+                 (unit - run_start) << page_size_log2_, true, false);
+             run_start = UINT32_MAX;
+           }
+@@ -977,8 +1010,8 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
+       // protect-to-writable invalidates it so its writes are still caught.
+       xbox360ps5::gpu_diag::watch_arms_shared.fetch_add(
+           1, std::memory_order_relaxed);
+-      memory().EnablePhysicalMemoryAccessCallbacks(
+-          valid_page_first << page_size_log2_,
++      memory().EnablePhysicalMemoryAccessCallbacksLocked(
++          global_lock, valid_page_first << page_size_log2_,
+           (valid_page_last - valid_page_first + 1) << page_size_log2_, true,
+           false);
+     }
+@@ -1043,6 +1076,11 @@ void SharedMemory::ReportRequestCacheStats() {
+     XELOGW("Performance range-cache: {} requests, {} reused validations; CPU/GPU invalidations preserved", stats.requests, stats.hits);
+     XELOGW("Performance uploads: {} bytes, {} chunks since last report; invalidation window {} bytes", upload_bytes_, upload_chunks_,
+            xbox360ps5::gpu_diag::invalidation_window.load(std::memory_order_relaxed));
++    if (xbox360ps5::gpu_diag::reuse_neighbor_uploads.load(
++            std::memory_order_relaxed)) {
++      XELOGW("Performance neighboring uploads: {} bytes reused",
++             neighbor_upload_bytes_reused_);
++    }
+     XELOGW("Performance lock-free: {} valid + {} unwatched requests answered without the global lock ({})",
+            lock_free_hits_, unwatched_lock_free_hits_,
+            xbox360ps5::gpu_diag::lock_free_valid.load(std::memory_order_relaxed) ? "on" : "off");
+@@ -1076,6 +1114,7 @@ void SharedMemory::ReportRequestCacheStats() {
+            fs_watch, fs_gpu, fs_pin, fs_unpin);
+   }
+   upload_bytes_ = upload_chunks_ = lock_free_hits_ = unwatched_lock_free_hits_ = 0;
++  neighbor_upload_bytes_reused_ = 0;
+   unwatched_skips_ = unwatched_uploads_ = unwatched_hash_ns_ = 0;
+   AgeUnwatchedPages();
+ }
+@@ -1326,14 +1365,24 @@ void SharedMemory::TryGetNextUploadRange(
+ }
+ 
+ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
+-    void* context_ptr, uint32_t physical_address_start, uint32_t length,
+-    bool exact_range) {
++    const global_unique_lock_type& global_lock, void* context_ptr,
++    uint32_t physical_address_start, uint32_t length, bool exact_range) {
+   return reinterpret_cast<SharedMemory*>(context_ptr)
+-      ->MemoryInvalidationCallback(physical_address_start, length, exact_range);
++      ->MemoryInvalidationCallbackLocked(global_lock, physical_address_start,
++                                         length, exact_range);
+ }
+ 
+ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+     uint32_t physical_address_start, uint32_t length, bool exact_range) {
++  auto global_lock = global_critical_region_.Acquire();
++  return MemoryInvalidationCallbackLocked(global_lock, physical_address_start,
++                                          length, exact_range);
++}
++
++std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackLocked(
++    const global_unique_lock_type& global_lock, uint32_t physical_address_start,
++    uint32_t length, bool exact_range) {
++  assert_true(global_lock.owns_lock());
+   if (length == 0 || physical_address_start >= kBufferSize) {
+     return std::make_pair(uint32_t(0), UINT32_MAX);
+   }
+@@ -1345,7 +1394,6 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+   uint32_t block_first = page_first >> 6;
+   uint32_t block_last = page_last >> 6;
+ 
+-  auto global_lock = global_critical_region_.Acquire();
+ #if XE_PLATFORM_PS5
+   request_cache_.Invalidate();
+   const uint32_t ps5_orig_page_first = page_first;
+@@ -1443,6 +1491,26 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+     }
+ #if XE_PLATFORM_PS5
++    if (xbox360ps5::gpu_diag::reuse_neighbor_uploads.load(
++            std::memory_order_relaxed)) {
++      // Full watched uploads are the only snapshots eligible for reuse.
++      // An exact invalidation or a directly faulted host page always takes
++      // the normal upload path. Never retain GPU-produced contents here.
++      const uint32_t block_first_page = i << 6;
++      const uint32_t direct_first = std::max(ps5_orig_page_first, block_first_page);
++      const uint32_t direct_last = std::min(ps5_orig_page_last, block_first_page + 63);
++      const uint64_t direct = direct_first <= direct_last
++          ? (UINT64_MAX << (direct_first & 63)) &
++                (UINT64_MAX >> (63 - (direct_last & 63)))
++          : 0;
++      const uint64_t neighbor_mask = exact_range ? 0 : invalidate_bits & ~direct;
++      const uint64_t valid_cpu =
++          __atomic_load_n(&system_page_flags_valid_[i], __ATOMIC_RELAXED) &
++          ~system_page_flags_valid_and_gpu_written_[i];
++      neighbor_invalidated_bits_[i] =
++          (neighbor_invalidated_bits_[i] & (~invalidate_bits | neighbor_mask)) |
++          (valid_cpu & neighbor_mask);
++    }
+     __atomic_fetch_and(&system_page_flags_valid_[i], ~invalidate_bits, __ATOMIC_RELEASE);
+ #else
+     system_page_flags_valid_[i] &= ~invalidate_bits;
+@@ -1450,7 +1518,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+   }
+ 
+-  FireWatches(page_first, page_last, false);
++  FireWatchesLocked(global_lock, page_first, page_last, false);
+ 
+ #if XE_PLATFORM_PS5
+   if (UnwatchedPagesEnabled()) {
+@@ -1516,7 +1584,8 @@ void SharedMemory::PrepareForTraceDownload() {
+       if (fire_watches_range_start == UINT32_MAX) {
+         fire_watches_range_start = fire_watches_page;
+       } else {
+-        FireWatches(fire_watches_range_start, fire_watches_page - 1, false);
++        FireWatchesLocked(global_lock, fire_watches_range_start,
++                          fire_watches_page - 1, false);
+         fire_watches_range_start = UINT32_MAX;
+       }
+       uint64_t fire_watches_block_mask =
+@@ -1563,7 +1632,8 @@ void SharedMemory::PrepareForTraceDownload() {
+   }
+   uint32_t page_count = kBufferSize >> page_size_log2_;
+   if (fire_watches_range_start != UINT32_MAX) {
+-    FireWatches(fire_watches_range_start, page_count - 1, false);
++    FireWatchesLocked(global_lock, fire_watches_range_start, page_count - 1,
++                      false);
+   }
+   if (gpu_written_range_start != UINT32_MAX) {
+     uint32_t gpu_written_range_length = page_count - gpu_written_range_start;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
+index ba6765b..cdbe0b6 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
+@@ -169,13 +169,23 @@ class SharedMemory {
+                                                 uint32_t length_allocations);
+ 
+   // Mark the memory range as updated and protect it.
+-  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu);
++  enum class UploadPageState : uint8_t {
++    kUntracked,
++    kWatched,
++    kNeighborInvalidated,
++  };
++  // The optional array has one entry per covered upload page.
++  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu,
++                      UploadPageState* upload_pages = nullptr);
+ 
+ #if XE_PLATFORM_PS5
+   // PS5X360 v2.0.0-canary: returns 4-bit dirty mask of 1 KiB sub-chunks inside
+   // an unwatched 4 KiB unit (0x0F if unseen/watched/non-4KiB). GPU thread only.
+   uint8_t GetUnwatchedDirtySubchunks(uint32_t unit) const;
+   bool request_allows_unwatched() const { return request_allows_unwatched_; }
++  void RecordNeighborUploadReuse(uint32_t bytes) {
++    neighbor_upload_bytes_reused_ += bytes;
++  }
+ #endif
+ 
+   // Uploads a range of host pages - only called if host GPU sparse memory
+@@ -281,6 +291,9 @@ class SharedMemory {
+   std::vector<uint64_t> unwatched_bits_;  // Left unwatched, compared by content.
+   std::vector<uint64_t> unwatched_seen_bits_;  // unit_hash_ is of the GPU copy.
+   std::vector<uint64_t> pinned_bits_;    // Something depends on its watch.
++  // Protected by the global critical region. Such pages were valid CPU
++  // uploads before being invalidated in the neighborhood of a write fault.
++  std::vector<uint64_t> neighbor_invalidated_bits_;
+   std::vector<uint16_t> watch_refcount_; // Active WatchRange count per unit.
+   std::vector<uint64_t> unit_hash_;
+   std::vector<uint64_t> unit_sub_hash_;       // 4 x 1 KiB sub-chunk hashes per 4 KiB unit
+@@ -290,14 +303,18 @@ class SharedMemory {
+   std::vector<uint64_t> block_alloc_fixed_epoch_;
+   bool request_allows_unwatched_ = false;  // GPU thread: the request served.
+   uint64_t unwatched_skips_ = 0, unwatched_uploads_ = 0;
++  uint64_t neighbor_upload_bytes_reused_ = 0;
+   std::atomic<uint64_t> unwatched_heated_{0}, unwatched_cooled_{0};
+ #endif
+   uint64_t *system_page_flags_valid_ = nullptr,
+            *system_page_flags_valid_and_gpu_written_ = nullptr;
+   unsigned num_system_page_flags_ = 0;
++  std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackLocked(
++      const global_unique_lock_type& global_lock, uint32_t physical_address_start,
++      uint32_t length, bool exact_range);
+   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
+-      void* context_ptr, uint32_t physical_address_start, uint32_t length,
+-      bool exact_range);
++      const global_unique_lock_type& global_lock, void* context_ptr,
++      uint32_t physical_address_start, uint32_t length, bool exact_range);
+ 
+   struct GlobalWatch {
+     GlobalWatchCallback callback;
+@@ -360,6 +377,9 @@ class SharedMemory {
+   // watches.
+   void FireWatches(uint32_t page_first, uint32_t page_last,
+                    bool invalidated_by_gpu);
++  void FireWatchesLocked(const global_unique_lock_type& global_lock,
++                         uint32_t page_first, uint32_t page_last,
++                         bool invalidated_by_gpu);
+   // Unlinks and frees the range and its nodes. Call this in the global critical
+   // region.
+   void UnlinkWatchRange(WatchRange* range);
+diff --git a/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc b/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc
+index fba60cd..4be5f1d 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc
+@@ -320,9 +320,6 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
+   start_unscaled &= 0x1FFFFFFF;
+   length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
+ #if XE_PLATFORM_PS5
+-  // Only bump resolve_epoch_ when the resolved range overlaps an unwatched
+-  // page; unrelated framebuffer/shadow resolves cannot overwrite unwatched
+-  // textures.
+   if (shared_memory().HasAnyUnwatchedPage(start_unscaled, length_unscaled)) {
+     ++resolve_epoch_;
+   }
+@@ -495,15 +492,11 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+ #if XE_PLATFORM_PS5
+     UpdateDynamicUnwatchedBindingBit(index);
+     if (!load_unsigned_data && binding.texture != nullptr &&
+-        binding.texture->NeedsDynamicCheck(current_submission_index_,
+-                                           current_frame_index_,
+-                                           resolve_epoch_)) {
++        NeedsDynamicCheck(*binding.texture)) {
+       load_unsigned_data = true;
+     }
+     if (!load_signed_data && binding.texture_signed != nullptr &&
+-        binding.texture_signed->NeedsDynamicCheck(current_submission_index_,
+-                                                  current_frame_index_,
+-                                                  resolve_epoch_)) {
++        NeedsDynamicCheck(*binding.texture_signed)) {
+       load_signed_data = true;
+     }
+ #endif
+@@ -550,23 +543,19 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+ #if XE_PLATFORM_PS5
+   // Dynamic unwatched textures have no SharedMemory write watch, so
+   // texture_became_outdated_ will not fire on CPU rewrites. Queue only those
+-  // already-synced dynamic slots whose submission/frame/resolve verification
+-  // has expired so static false-shared textures are not re-hashed every draw.
++  // already-synced dynamic slots whose current-frame or resolve verification
++  // has expired so stable textures avoid repeated verification.
+   uint32_t dynamic_synced = used_texture_mask & texture_bindings_in_sync_ &
+                             dynamic_unwatched_bindings_mask_;
+   while (xe::bit_scan_forward(dynamic_synced, &index)) {
+     dynamic_synced = xe::clear_lowest_bit(dynamic_synced);
+     const TextureBinding& binding = texture_bindings_[index];
+     if (binding.texture != nullptr &&
+-        binding.texture->NeedsDynamicCheck(current_submission_index_,
+-                                           current_frame_index_,
+-                                           resolve_epoch_)) {
++        NeedsDynamicCheck(*binding.texture)) {
+       queue_texture_to_load(binding.texture);
+     }
+     if (binding.texture_signed != nullptr &&
+-        binding.texture_signed->NeedsDynamicCheck(current_submission_index_,
+-                                                  current_frame_index_,
+-                                                  resolve_epoch_)) {
++        NeedsDynamicCheck(*binding.texture_signed)) {
+       queue_texture_to_load(binding.texture_signed);
+     }
+   }
+@@ -852,15 +841,16 @@ void TextureCache::Texture::WatchCallback(
+     mips_watch_handle_ = nullptr;
+ #if XE_PLATFORM_PS5
+     if (invalidated_by_gpu) {
+-      cpu_invalidation_heat_mips_ = 0;
++      cpu_invalidation_heat_mips_.store(0, std::memory_order_relaxed);
+       dynamic_unwatched_mips_ = false;
+       dynamic_mips_hash_valid_ = false;
+       dynamic_mips_verified_submission_ = UINT64_MAX;
+-      dynamic_mips_verified_frame_ = UINT64_MAX;
+-      dynamic_mips_verified_resolve_epoch_ = UINT64_MAX;
+       dynamic_mips_unchanged_checks_ = 0;
+-    } else if (cpu_invalidation_heat_mips_ < UINT8_MAX) {
+-      ++cpu_invalidation_heat_mips_;
++    } else {
++      const uint8_t heat = cpu_invalidation_heat_mips_.load(std::memory_order_relaxed);
++      if (heat < UINT8_MAX) {
++        cpu_invalidation_heat_mips_.store(uint8_t(heat + 1), std::memory_order_relaxed);
++      }
+     }
+ #endif
+   } else {
+@@ -869,15 +859,16 @@ void TextureCache::Texture::WatchCallback(
+     base_watch_handle_ = nullptr;
+ #if XE_PLATFORM_PS5
+     if (invalidated_by_gpu) {
+-      cpu_invalidation_heat_base_ = 0;
++      cpu_invalidation_heat_base_.store(0, std::memory_order_relaxed);
+       dynamic_unwatched_base_ = false;
+       dynamic_base_hash_valid_ = false;
+       dynamic_base_verified_submission_ = UINT64_MAX;
+-      dynamic_base_verified_frame_ = UINT64_MAX;
+-      dynamic_base_verified_resolve_epoch_ = UINT64_MAX;
+       dynamic_base_unchanged_checks_ = 0;
+-    } else if (cpu_invalidation_heat_base_ < UINT8_MAX) {
+-      ++cpu_invalidation_heat_base_;
++    } else {
++      const uint8_t heat = cpu_invalidation_heat_base_.load(std::memory_order_relaxed);
++      if (heat < UINT8_MAX) {
++        cpu_invalidation_heat_base_.store(uint8_t(heat + 1), std::memory_order_relaxed);
++      }
+     }
+ #endif
+   }
+@@ -1035,6 +1026,28 @@ uint32_t TextureCache::GetIntegerScaleBits(
+ }
+ 
+ #if XE_PLATFORM_PS5
++bool TextureCache::NeedsDynamicCheck(const Texture& texture) const {
++  if (!texture.IsDynamicUnwatched()) {
++    return false;
++  }
++  if (!shared_memory().UnwatchedPagesEnabled()) {
++    return true;
++  }
++  const auto needs_check = [&](uint8_t unchanged, uint64_t frame,
++                               uint64_t resolve_epoch) {
++    return unchanged < Texture::kDynamicStableUnchangedChecks ||
++           frame != current_frame_index_ || resolve_epoch != resolve_epoch_;
++  };
++  return (texture.dynamic_unwatched_base_ &&
++          needs_check(texture.dynamic_base_unchanged_checks_,
++                      texture.dynamic_base_verified_frame_,
++                      texture.dynamic_base_verified_resolve_epoch_)) ||
++         (texture.dynamic_unwatched_mips_ &&
++          needs_check(texture.dynamic_mips_unchanged_checks_,
++                      texture.dynamic_mips_verified_frame_,
++                      texture.dynamic_mips_verified_resolve_epoch_));
++}
++
+ TextureCache::DynamicSubresourceEval TextureCache::EvaluateDynamicSubresource(
+     Texture& texture, bool is_mip, bool currently_outdated) {
+   DynamicSubresourceEval eval;
+@@ -1052,17 +1065,16 @@ TextureCache::DynamicSubresourceEval TextureCache::EvaluateDynamicSubresource(
+       is_mip ? texture.dynamic_mips_hash_valid_ : texture.dynamic_base_hash_valid_;
+   uint64_t& stored_hash =
+       is_mip ? texture.dynamic_mips_hash_ : texture.dynamic_base_hash_;
+-  uint8_t& heat = is_mip ? texture.cpu_invalidation_heat_mips_
+-                         : texture.cpu_invalidation_heat_base_;
+-  uint8_t& conflict_demotions =
+-      is_mip ? texture.dynamic_conflict_demotions_mips_
+-             : texture.dynamic_conflict_demotions_base_;
++  auto& heat = is_mip ? texture.cpu_invalidation_heat_mips_
++                      : texture.cpu_invalidation_heat_base_;
++  uint8_t& demotions = is_mip ? texture.dynamic_demotions_mips_
++                             : texture.dynamic_demotions_base_;
+   uint64_t& verified_submission =
+       is_mip ? texture.dynamic_mips_verified_submission_
+              : texture.dynamic_base_verified_submission_;
+   uint64_t& verified_frame = is_mip ? texture.dynamic_mips_verified_frame_
+-                                    : texture.dynamic_base_verified_frame_;
+-  uint64_t& verified_resolve_epoch =
++                                   : texture.dynamic_base_verified_frame_;
++  uint64_t& verified_resolve =
+       is_mip ? texture.dynamic_mips_verified_resolve_epoch_
+              : texture.dynamic_base_verified_resolve_epoch_;
+   uint8_t& unchanged_checks = is_mip ? texture.dynamic_mips_unchanged_checks_
+@@ -1079,14 +1091,10 @@ TextureCache::DynamicSubresourceEval TextureCache::EvaluateDynamicSubresource(
+       is_dynamic = false;
+       hash_valid = false;
+       verified_submission = UINT64_MAX;
+-      verified_frame = UINT64_MAX;
+-      verified_resolve_epoch = UINT64_MAX;
+       unchanged_checks = 0;
+       if (shared_memory().IsRangePinned(addr, aligned_size)) {
+-        heat = 0;
+-        if (conflict_demotions < UINT8_MAX) {
+-          ++conflict_demotions;
+-        }
++        heat.store(0, std::memory_order_relaxed);
++        ++demotions;
+       }
+       xbox360ps5::gpu_diag::dyn_tex_demotions.fetch_add(
+           1, std::memory_order_relaxed);
+@@ -1099,36 +1107,30 @@ TextureCache::DynamicSubresourceEval TextureCache::EvaluateDynamicSubresource(
+     if (verified_submission != current_submission_index_) {
+       shared_memory().TouchUnwatchedRange(addr, aligned_size);
+     }
++    if (hash_valid &&
++        unchanged_checks >= Texture::kDynamicStableUnchangedChecks &&
++        verified_frame == current_frame_index_ &&
++        verified_resolve == resolve_epoch_) {
++      verified_submission = current_submission_index_;
++      eval.use_dynamic = true;
++      return eval;
++    }
+     const uint64_t t0 = xe::Clock::QueryHostTickCount();
+     const uint64_t h = XXH3_64bits(
+         shared_memory().guest_memory().TranslatePhysical(addr), raw_size);
+     xbox360ps5::gpu_diag::dyn_tex_hash_bytes.fetch_add(
+-      raw_size, std::memory_order_relaxed);
+-  xbox360ps5::gpu_diag::dyn_tex_hash_ns.fetch_add(
++        raw_size, std::memory_order_relaxed);
++    xbox360ps5::gpu_diag::dyn_tex_hash_ns.fetch_add(
+         xe::Clock::QueryHostTickCount() - t0, std::memory_order_relaxed);
+     eval.use_dynamic = true;
+     eval.new_hash = h;
+     if (hash_valid && stored_hash == h) {
+       verified_submission = current_submission_index_;
+       verified_frame = current_frame_index_;
+-      verified_resolve_epoch = resolve_epoch_;
++      verified_resolve = resolve_epoch_;
+       if (unchanged_checks < UINT8_MAX) {
+         ++unchanged_checks;
+       }
+-      if (unchanged_checks >= 8) {
+-        // Request a watched upload before reusing a stable texture. A later
+-        // guest rewrite can then invalidate it even within this frame.
+-        is_dynamic = false;
+-        hash_valid = false;
+-        unchanged_checks = 0;
+-        eval.use_dynamic = false;
+-        eval.need_upload = true;
+-        eval.demoted = true;
+-        eval.state_changed = true;
+-        xbox360ps5::gpu_diag::dyn_tex_demotions.fetch_add(
+-            1, std::memory_order_relaxed);
+-        return eval;
+-      }
+       xbox360ps5::gpu_diag::dyn_tex_skips.fetch_add(1,
+                                                     std::memory_order_relaxed);
+       eval.need_upload = false;
+@@ -1143,12 +1145,12 @@ TextureCache::DynamicSubresourceEval TextureCache::EvaluateDynamicSubresource(
+ 
+   eval.need_upload = currently_outdated;
+   if (!currently_outdated || !eligible ||
+-      conflict_demotions >= Texture::kDynamicMaxConflictDemotions) {
++      demotions >= Texture::kDynamicMaxDemotions) {
+     return eval;
+   }
+ 
+   const bool should_promote =
+-      (heat >= Texture::kDynamicPromoteHeat) ||
++      heat.load(std::memory_order_relaxed) >= Texture::kDynamicPromoteHeat ||
+       shared_memory().IsRangeUnwatched(addr, aligned_size);
+   if (should_promote &&
+       shared_memory().PromoteRangeUnwatched(addr, aligned_size)) {
+@@ -1156,14 +1158,12 @@ TextureCache::DynamicSubresourceEval TextureCache::EvaluateDynamicSubresource(
+     const uint64_t h = XXH3_64bits(
+         shared_memory().guest_memory().TranslatePhysical(addr), raw_size);
+     xbox360ps5::gpu_diag::dyn_tex_hash_bytes.fetch_add(
+-      raw_size, std::memory_order_relaxed);
+-  xbox360ps5::gpu_diag::dyn_tex_hash_ns.fetch_add(
++        raw_size, std::memory_order_relaxed);
++    xbox360ps5::gpu_diag::dyn_tex_hash_ns.fetch_add(
+         xe::Clock::QueryHostTickCount() - t0, std::memory_order_relaxed);
+     is_dynamic = true;
+     hash_valid = false;
+     verified_submission = UINT64_MAX;
+-    verified_frame = UINT64_MAX;
+-    verified_resolve_epoch = UINT64_MAX;
+     unchanged_checks = 0;
+     xbox360ps5::gpu_diag::dyn_tex_promotions.fetch_add(
+         1, std::memory_order_relaxed);
+@@ -1251,8 +1251,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
+       ++likely_outdated;
+     }
+ #if XE_PLATFORM_PS5
+-    else if (current->NeedsDynamicCheck(current_submission_index_,
+-                                        current_frame_index_, resolve_epoch_)) {
++    else if (current->IsDynamicUnwatched()) {
+       ++likely_dynamic;
+     }
+ #endif
+@@ -1286,8 +1285,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
+       index_mips_outdated |= static_cast<uint64_t>(mips_outdated) << i;
+       if (!base_outdated && !mips_outdated) {
+ #if XE_PLATFORM_PS5
+-        if (!current->NeedsDynamicCheck(current_submission_index_,
+-                                        current_frame_index_, resolve_epoch_)) {
++        if (!current->IsDynamicUnwatched()) {
+           textures[i] = nullptr;
+         } else {
+           nkept++;
+@@ -1303,9 +1301,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
+ #if XE_PLATFORM_PS5
+   else {
+     for (uint32_t i = 0; i < n_textures; ++i) {
+-      if (textures[i]->NeedsDynamicCheck(current_submission_index_,
+-                                         current_frame_index_,
+-                                         resolve_epoch_)) {
++      if (textures[i]->IsDynamicUnwatched()) {
+         nkept++;
+       } else {
+         textures[i] = nullptr;
+@@ -1476,8 +1472,7 @@ bool TextureCache::LoadTextureData(Texture& texture) {
+       texture.base_outdated_lockless() || texture.mips_outdated_lockless();
+ #if XE_PLATFORM_PS5
+   if (!likely_outdated &&
+-      !texture.NeedsDynamicCheck(current_submission_index_,
+-                                 current_frame_index_, resolve_epoch_)) {
++      !texture.IsDynamicUnwatched()) {
+     return true;
+   }
+ #else
+diff --git a/.deps/xenia-canary/src/xenia/gpu/texture_cache.h b/.deps/xenia-canary/src/xenia/gpu/texture_cache.h
+index 6f22b72..d6bafda 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/texture_cache.h
++++ b/.deps/xenia-canary/src/xenia/gpu/texture_cache.h
+@@ -308,21 +308,15 @@ class TextureCache {
+ #if XE_PLATFORM_PS5
+     // PS5X360 v1.7.2-canary: dynamic unwatched CPU-written texture support.
+     static constexpr uint32_t kDynamicUnwatchedMaxBytes = 256u * 1024u;
+-    // Small CPU-dynamic textures (HUD/font/UI/LUT <= 16 KiB) always re-hash so
+-    // same-submission or mid-frame CPU rewrites never render stale glyphs.
+-    static constexpr uint32_t kDynamicSmallAlwaysCheckBytes = 16u * 1024u;
+     static constexpr uint8_t kDynamicPromoteHeat = 3;
+-    static constexpr uint8_t kDynamicMaxConflictDemotions = 2;
+-    static constexpr uint8_t kDynamicStableUnchangedChecks = 4;
++    static constexpr uint8_t kDynamicMaxDemotions = 2;
++    static constexpr uint8_t kDynamicStableUnchangedChecks = 8;
+ 
+     bool dynamic_unwatched_base() const { return dynamic_unwatched_base_; }
+     bool dynamic_unwatched_mips() const { return dynamic_unwatched_mips_; }
+     bool IsDynamicUnwatched() const {
+       return dynamic_unwatched_base_ || dynamic_unwatched_mips_;
+     }
+-    bool NeedsDynamicCheck(uint64_t, uint64_t, uint64_t) const {
+-      return IsDynamicUnwatched();
+-    }
+     void MarkOutdated(const global_unique_lock_type& global_lock, bool is_mip) {
+       if (is_mip) {
+         mips_outdated_ = true;
+@@ -385,12 +379,12 @@ class TextureCache {
+     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
+     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
+ #if XE_PLATFORM_PS5
+-    // PS5X360 v1.7.2-canary: dynamic unwatched state (GPU thread except
+-    // cpu_invalidation_heat_* updated under global_critical_region_).
+-    uint8_t cpu_invalidation_heat_base_ = 0;
+-    uint8_t cpu_invalidation_heat_mips_ = 0;
+-    uint8_t dynamic_conflict_demotions_base_ = 0;
+-    uint8_t dynamic_conflict_demotions_mips_ = 0;
++    // CPU watch callbacks update heat under the global lock. The GPU thread
++    // reads it without that lock when deciding whether to promote a texture.
++    std::atomic<uint8_t> cpu_invalidation_heat_base_{0};
++    std::atomic<uint8_t> cpu_invalidation_heat_mips_{0};
++    uint8_t dynamic_demotions_base_ = 0;
++    uint8_t dynamic_demotions_mips_ = 0;
+     bool dynamic_unwatched_base_ = false;
+     bool dynamic_unwatched_mips_ = false;
+     bool dynamic_base_hash_valid_ = false;
+@@ -805,6 +799,7 @@ class TextureCache {
+ #if XE_PLATFORM_PS5
+   uint64_t current_frame_index_ = 0;
+   uint64_t resolve_epoch_ = 0;
++  bool NeedsDynamicCheck(const Texture& texture) const;
+ #endif
+ 
+   struct FastTextureLookupEntry {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+index e04c4fc..9320ed9 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -253,6 +253,9 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
+ 
+ void VulkanSharedMemory::ClearCache() {
+   SharedMemory::ClearCache();
++#if XE_PLATFORM_PS5
++  upload_snapshot_pages_.clear();
++#endif
+ 
+   upload_buffer_pool_->ClearCache();
+ }
+@@ -417,6 +420,75 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(
+   return true;
+ }
+ 
++#if XE_PLATFORM_PS5
++void VulkanSharedMemory::ForgetUploadSnapshots(uint32_t first,
++                                               uint32_t count) {
++  if (upload_snapshot_pages_.empty()) {
++    return;
++  }
++  for (uint32_t page = first; page < first + count; ++page) {
++    uint32_t& tag = upload_snapshot_pages_[page % upload_snapshot_pages_.size()];
++    if (tag == page) {
++      tag = UINT32_MAX;
++    }
++  }
++}
++
++void VulkanSharedMemory::StageWatchedUpload(uint32_t first, uint32_t count,
++                                           uint8_t* staging,
++                                           VkDeviceSize buffer_offset) {
++  const uint32_t page_bytes = 1u << page_size_log2();
++  const uint32_t address = first << page_size_log2();
++  upload_page_states_.assign(count, UploadPageState::kUntracked);
++  // Arm before observing CPU bytes. Writes after arming invalidate the
++  // pending copy just as they do for the ordinary upload path.
++  MakeRangeValid(address, count * page_bytes, false, upload_page_states_.data());
++  const uint8_t* guest = memory().TranslatePhysical(address);
++
++  uint32_t run_start = 0;
++  for (uint32_t i = 0; i <= count; ++i) {
++    bool reused = false;
++    if (i < count) {
++      const uint32_t page = first + i;
++      const uint32_t slot = page % upload_snapshot_pages_.size();
++      const size_t offset = size_t(i) * page_bytes;
++      uint8_t* snapshot = upload_snapshot_bytes_.data() +
++                          size_t(slot) * page_bytes;
++      uint32_t& tag = upload_snapshot_pages_[slot];
++      const UploadPageState state = upload_page_states_[i];
++      reused = state == UploadPageState::kNeighborInvalidated &&
++               tag == page &&
++               std::memcmp(guest + offset, snapshot, page_bytes) == 0;
++      if (reused) {
++        RecordNeighborUploadReuse(page_bytes);
++      } else {
++        const uint8_t* source = guest + offset;
++        if (state != UploadPageState::kUntracked) {
++          // Snapshot in cached memory, then stage those same bytes. Mapped
++          // Vulkan upload memory may be optimized for writes only.
++          std::memcpy(snapshot, source, page_bytes);
++          source = snapshot;
++          tag = page;
++        } else if (tag == page) {
++          tag = UINT32_MAX;
++        }
++        std::memcpy(staging + offset, source, page_bytes);
++      }
++    }
++    if (i == count || reused) {
++      if (i > run_start) {
++        const VkDeviceSize offset = VkDeviceSize(run_start) * page_bytes;
++        const VkDeviceSize size = VkDeviceSize(i - run_start) * page_bytes;
++        upload_regions_.push_back(
++            {buffer_offset + offset, address + offset, size});
++        RecordUploadBytes(static_cast<uint64_t>(size));
++      }
++      run_start = i + 1;
++    }
++  }
++}
++#endif
++
+ bool VulkanSharedMemory::UploadRanges(
+     const std::pair<uint32_t, uint32_t>* upload_page_ranges,
+     uint32_t num_upload_ranges) {
+@@ -442,7 +514,21 @@ bool VulkanSharedMemory::UploadRanges(
+   upload_regions_.clear();
+   VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
+ 
+-  // for (auto upload_range : upload_page_ranges) {
++#if XE_PLATFORM_PS5
++  const uint32_t memory_window =
++      xbox360ps5::gpu_diag::invalidation_window.load(std::memory_order_relaxed);
++  const bool reuse_neighbors = xbox360ps5::gpu_diag::reuse_neighbor_uploads.load(
++                                   std::memory_order_relaxed) &&
++                               (memory_window == 0 ||
++                                memory_window > xe::memory::page_size());
++  if (reuse_neighbors && upload_snapshot_pages_.empty()) {
++    upload_snapshot_pages_.assign(kUploadSnapshotBytes >> page_size_log2(),
++                                  UINT32_MAX);
++    upload_snapshot_bytes_.resize(kUploadSnapshotBytes);
++  } else if (!reuse_neighbors) {
++    upload_snapshot_pages_.clear();
++  }
++#endif
+   for (unsigned int i = 0; i < num_upload_ranges; ++i) {
+     uint32_t upload_range_start = upload_page_ranges[i].first;
+     uint32_t upload_range_length = upload_page_ranges[i].second;
+@@ -456,6 +542,10 @@ bool VulkanSharedMemory::UploadRanges(
+                          upload_range_length << page_size_log2());
+ #else
+     const bool range_is_unwatched = false;
++#endif
++#if XE_PLATFORM_PS5
++    bool snapshots_allowed =
++        reuse_neighbors && !cvars::gpu_allow_invalid_upload_range;
+ #endif
+     if (upload_range_length > 0 && !cvars::gpu_allow_invalid_upload_range) {
+       const uint32_t range_start_addr = upload_range_start << page_size_log2();
+@@ -463,17 +553,10 @@ bool VulkanSharedMemory::UploadRanges(
+           upload_range_start + upload_range_length - 1;
+       const uint32_t range_end_addr = upload_range_last_page
+                                       << page_size_log2();
+-      const memory::PageAccess start_access =
+-          memory().GetPhysicalHeap()->QueryRangeAccess(range_start_addr,
+-                                                       range_start_addr);
+-      const memory::PageAccess end_access =
+-          (range_end_addr == range_start_addr)
+-              ? start_access
+-              : memory().GetPhysicalHeap()->QueryRangeAccess(range_end_addr,
+-                                                             range_end_addr);
+-      if (start_access == xe::memory::PageAccess::kNoAccess ||
+-          end_access == xe::memory::PageAccess::kNoAccess) {
++      if (!memory().GetPhysicalHeap()->AreRangeEndpointsReadable(
++              range_start_addr, range_end_addr)) {
+ #if XE_PLATFORM_PS5
++        snapshots_allowed = false;
+         // Xbox360PS5: a game may still draw from memory it has released
+         // (Left 4 Dead 2 does, several times a second; the console's GPU
+         // could read any physical page). When asked to, such a range is
+@@ -519,6 +602,7 @@ bool VulkanSharedMemory::UploadRanges(
+       // PS5X360 v2.0.0-canary: upload only coalesced dirty 1 KiB sub-chunks
+       // inside unwatched 4 KiB pages (cuts staging + GDDR6 DMA traffic up to
+       // 4x on dynamic vertex/constant buffer updates).
++      ForgetUploadSnapshots(upload_range_start, upload_range_length);
+       const uint32_t total_chunks = upload_range_length * 4;
+       const uint32_t base_chunk = upload_range_start * 4;
+       uint32_t uploaded_bytes = 0;
+@@ -612,6 +696,25 @@ bool VulkanSharedMemory::UploadRanges(
+         successful = false;
+         break;
+       }
++      const uint32_t upload_buffer_pages =
++          uint32_t(upload_buffer_size >> page_size_log2());
++#if XE_PLATFORM_PS5
++      if (snapshots_allowed) {
++        if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
++          command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
++                                         uint32_t(upload_regions_.size()),
++                                         upload_regions_.data());
++          upload_regions_.clear();
++        }
++        upload_buffer_previous = upload_buffer;
++        StageWatchedUpload(upload_range_start, upload_buffer_pages,
++                           upload_buffer_mapping, upload_buffer_offset);
++        upload_range_start += upload_buffer_pages;
++        upload_range_length -= upload_buffer_pages;
++        continue;
++      }
++      ForgetUploadSnapshots(upload_range_start, upload_buffer_pages);
++#endif
+       MakeRangeValid(upload_range_start << page_size_log2(),
+                      uint32_t(upload_buffer_size), false);
+ 
+@@ -645,8 +748,6 @@ bool VulkanSharedMemory::UploadRanges(
+         RecordUploadBytes(upload_buffer_size);
+       }
+ #endif
+-      uint32_t upload_buffer_pages =
+-          uint32_t(upload_buffer_size >> page_size_log2());
+       upload_range_start += upload_buffer_pages;
+       upload_range_length -= upload_buffer_pages;
+     }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+index 7defe21..58f222d 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+@@ -83,6 +83,17 @@ class VulkanSharedMemory : public SharedMemory {
+ 
+   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+   std::vector<VkBufferCopy> upload_regions_;
++#if XE_PLATFORM_PS5
++  // GPU-thread-only cache of exact bytes staged for watched uploads.
++  // Slot collisions fall back to uploading. Only used for selected titles.
++  static constexpr uint32_t kUploadSnapshotBytes = 8u * 1024u * 1024u;
++  std::vector<uint32_t> upload_snapshot_pages_;
++  std::vector<uint8_t> upload_snapshot_bytes_;
++  std::vector<UploadPageState> upload_page_states_;
++  void ForgetUploadSnapshots(uint32_t first, uint32_t count);
++  void StageWatchedUpload(uint32_t first, uint32_t count, uint8_t* staging,
++                          VkDeviceSize buffer_offset);
++#endif
+ 
+   // Created temporarily, only for downloading.
+   VkBuffer trace_download_buffer_ = VK_NULL_HANDLE;
+diff --git a/.deps/xenia-canary/src/xenia/memory.cc b/.deps/xenia-canary/src/xenia/memory.cc
+index 530df2c..4a55254 100644
+--- a/.deps/xenia-canary/src/xenia/memory.cc
++++ b/.deps/xenia-canary/src/xenia/memory.cc
+@@ -775,21 +775,37 @@ void Memory::UnregisterPhysicalMemoryReadCallback(void* callback_handle) {
+ void Memory::EnablePhysicalMemoryAccessCallbacks(
+     uint32_t physical_address, uint32_t length,
+     bool enable_invalidation_notifications, bool enable_data_providers) {
+-  // PS5X360_V167_MEM_WATCH_OPT: hold the recursive global lock once across all
+-  // 4 physical heap mappings instead of acquiring/releasing it 4 separate times.
++  if (!length || (!enable_invalidation_notifications && !enable_data_providers)) {
++    return;
++  }
++  // Keep notification flags and protection changes across all aliases under
++  // one acquisition of the global critical region.
+   auto global_lock = global_critical_region_.Acquire();
+-  heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
+-                                         enable_invalidation_notifications,
+-                                         enable_data_providers);
+-  heaps_.vC0000000.EnableAccessCallbacks(physical_address, length,
+-                                         enable_invalidation_notifications,
+-                                         enable_data_providers);
+-  heaps_.vE0000000.EnableAccessCallbacks(physical_address, length,
+-                                         enable_invalidation_notifications,
+-                                         enable_data_providers);
+-  heaps_.v7F000000.EnableAccessCallbacks(physical_address, length,
+-                                         enable_invalidation_notifications,
+-                                         enable_data_providers);
++  EnablePhysicalMemoryAccessCallbacksLocked(
++      global_lock, physical_address, length, enable_invalidation_notifications,
++      enable_data_providers);
++}
++
++void Memory::EnablePhysicalMemoryAccessCallbacksLocked(
++    const global_unique_lock_type& global_lock, uint32_t physical_address,
++    uint32_t length, bool enable_invalidation_notifications,
++    bool enable_data_providers) {
++  assert_true(global_lock.owns_lock());
++  if (!length || (!enable_invalidation_notifications && !enable_data_providers)) {
++    return;
++  }
++  heaps_.vA0000000.EnableAccessCallbacksLocked(
++      physical_address, length, enable_invalidation_notifications,
++      enable_data_providers);
++  heaps_.vC0000000.EnableAccessCallbacksLocked(
++      physical_address, length, enable_invalidation_notifications,
++      enable_data_providers);
++  heaps_.vE0000000.EnableAccessCallbacksLocked(
++      physical_address, length, enable_invalidation_notifications,
++      enable_data_providers);
++  heaps_.v7F000000.EnableAccessCallbacksLocked(
++      physical_address, length, enable_invalidation_notifications,
++      enable_data_providers);
+ }
+ 
+ uint32_t Memory::SystemHeapAlloc(uint32_t size, uint32_t alignment,
+@@ -1860,6 +1876,24 @@ xe::memory::PageAccess BaseHeap::QueryRangeAccess(uint32_t low_address,
+   }
+ }
+ 
++bool BaseHeap::AreRangeEndpointsReadable(uint32_t first_address,
++                                         uint32_t last_address) {
++  if (first_address > last_address || first_address < heap_base_ ||
++      (last_address - heap_base_) >= heap_size_) {
++    return false;
++  }
++  const uint32_t first_page = (first_address - heap_base_) >> page_size_shift_;
++  const uint32_t last_page = (last_address - heap_base_) >> page_size_shift_;
++  auto global_lock = global_critical_region_.Acquire();
++  const auto readable = [&](uint32_t page) {
++    const auto& entry = page_table_[page];
++    return (entry.state & kMemoryAllocationCommit) &&
++           (entry.current_protect & kMemoryProtectRead);
++  };
++  return readable(first_page) &&
++         (first_page == last_page || readable(last_page));
++}
++
+ VirtualHeap::VirtualHeap() = default;
+ 
+ VirtualHeap::~VirtualHeap() = default;
+@@ -2150,11 +2184,10 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
+   return BaseHeap::Protect(address, size, protect);
+ }
+ 
+-void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
+-                                         uint32_t length,
+-                                         bool enable_invalidation_notifications,
+-                                         bool enable_data_providers) {
+-  if (!enable_invalidation_notifications && !enable_data_providers) {
++void PhysicalHeap::EnableAccessCallbacksLocked(
++    uint32_t physical_address, uint32_t length,
++    bool enable_invalidation_notifications, bool enable_data_providers) {
++  if (reserved_page_count() == 0) {
+     return;
+   }
+   uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
+@@ -2189,10 +2222,6 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
+       enable_data_providers ? xe::memory::PageAccess::kNoAccess
+                             : xe::memory::PageAccess::kReadOnly;
+ 
+-  auto global_lock = global_critical_region_.Acquire();
+-  if (reserved_page_count() == 0) {
+-    return;
+-  }
+   if (enable_invalidation_notifications) {
+     if (enable_data_providers) {
+       EnableAccessCallbacksInner<true, true>(system_page_first,
+@@ -2263,12 +2292,15 @@ XE_NOINLINE void PhysicalHeap::EnableAccessCallbacksInner(
+     // polled for the last time without releasing the lock.
+     SystemPageFlagsBlock& page_flags_block = sys_page_flags[i >> 6];
+ 
+-#if XE_ARCH_AMD64 == 1
+-    // x86 modulus shift
+-    uint64_t page_flags_bit = uint64_t(1) << i;
+-#else
+-    uint64_t page_flags_bit = uint64_t(1) << (i & 63);
+-#endif
++    const uint64_t page_flags_bit = uint64_t(1) << (i & 63);
++    if constexpr (enable_invalidation_notifications && !enable_data_providers) {
++      // In a mixed block this page may already be watched. With no open
++      // protection run it needs neither a guest-access lookup nor a syscall.
++      if (protect_system_page_first == UINT32_MAX &&
++          (page_flags_block.notify_on_invalidation & page_flags_bit)) {
++        continue;
++      }
++    }
+ 
+     xe::memory::PageAccess current_page_access = SystemPageGuestAccess(i);
+     bool protect_system_page = false;
+@@ -2519,7 +2551,8 @@ bool PhysicalHeap::TriggerCallbacks(
+   for (auto invalidation_callback :
+        memory_->physical_memory_invalidation_callbacks_) {
+     std::pair<uint32_t, uint32_t> callback_unwatch_range =
+-        invalidation_callback->first(invalidation_callback->second,
++        invalidation_callback->first(global_lock_locked_once,
++                                     invalidation_callback->second,
+                                      physical_address_start, physical_length,
+                                      unwatch_exact_range);
+     if (!unwatch_exact_range) {
+diff --git a/.deps/xenia-canary/src/xenia/memory.h b/.deps/xenia-canary/src/xenia/memory.h
+index b27679d..1364df4 100644
+--- a/.deps/xenia-canary/src/xenia/memory.h
++++ b/.deps/xenia-canary/src/xenia/memory.h
+@@ -244,6 +244,9 @@ class BaseHeap {
+   xe::memory::PageAccess QueryRangeAccess(uint32_t low_address,
+                                           uint32_t high_address);
+ 
++  // Checks both endpoints under one hold of the guest page table lock.
++  bool AreRangeEndpointsReadable(uint32_t first_address, uint32_t last_address);
++
+   bool Save(ByteStream* stream);
+   bool Restore(ByteStream* stream);
+ 
+@@ -327,14 +330,6 @@ class PhysicalHeap : public BaseHeap {
+   bool Protect(uint32_t address, uint32_t size, uint32_t protect,
+                uint32_t* old_protect = nullptr) override;
+ 
+-  void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
+-                             bool enable_invalidation_notifications,
+-                             bool enable_data_providers);
+-  template <bool enable_invalidation_notifications, bool enable_data_providers>
+-  XE_NOINLINE void EnableAccessCallbacksInner(
+-      const uint32_t system_page_first, const uint32_t system_page_last,
+-      xe::memory::PageAccess protect_access) XE_RESTRICT;
+-
+   // Returns true if any page in the range was watched. With
+   // invalidate_unwatched the callbacks are raised even when no watch is armed
+   // for a caller that knows the range is about to change rather than one
+@@ -392,6 +387,18 @@ class PhysicalHeap : public BaseHeap {
+     return access;
+   }
+ 
++ private:
++  friend class Memory;
++
++  // Memory holds the global critical region across all physical aliases.
++  void EnableAccessCallbacksLocked(uint32_t physical_address, uint32_t length,
++                                   bool enable_invalidation_notifications,
++                                   bool enable_data_providers);
++  template <bool enable_invalidation_notifications, bool enable_data_providers>
++  XE_NOINLINE void EnableAccessCallbacksInner(
++      const uint32_t system_page_first, const uint32_t system_page_last,
++      xe::memory::PageAccess protect_access) XE_RESTRICT;
++
+  protected:
+   VirtualHeap* parent_heap_;
+ 
+@@ -574,9 +581,9 @@ class Memory {
+ 
+   // Returns start and length of the smallest physical memory region surrounding
+   // the watched region that can be safely unwatched, if it doesn't matter,
+-  // return (0, UINT32_MAX).
++  // return (0, UINT32_MAX). The caller holds the global critical region.
+   typedef std::pair<uint32_t, uint32_t> (*PhysicalMemoryInvalidationCallback)(
+-      void* context_ptr, uint32_t physical_address_start, uint32_t length,
++      const global_unique_lock_type& global_lock, void* context_ptr, uint32_t physical_address_start, uint32_t length,
+       bool exact_range);
+   // Returns a handle for unregistering or for skipping one notification handler
+   // while triggering data providers.
+@@ -604,6 +611,12 @@ class Memory {
+       uint32_t physical_address, uint32_t length,
+       bool enable_invalidation_notifications, bool enable_data_providers);
+ 
++  // Same operation for callers already holding the global critical region.
++  void EnablePhysicalMemoryAccessCallbacksLocked(
++      const global_unique_lock_type& global_lock, uint32_t physical_address,
++      uint32_t length, bool enable_invalidation_notifications,
++      bool enable_data_providers);
++
+   // Forces triggering of watch callbacks for a virtual address range if pages
+   // are watched there and unwatching them. Returns whether any page was
+   // watched. Must be called with global critical region locking depth of 1.
+diff --git a/RELEASE-SOURCE.md b/RELEASE-SOURCE.md
+index f2233e9..a0ccaa4 100644
+--- a/RELEASE-SOURCE.md
++++ b/RELEASE-SOURCE.md
+@@ -1,9 +1,9 @@
+-# PX360 v3.2.2 source snapshot
++# PX360 v3.2.3 source snapshot
+ 
+-This archive contains the PX360 and Xenia Canary worktrees used for the PX360 3.2.2 executable, the modified Mesa files, original LSFG compute shaders, vendored frame-generation code, upstream shader generation inputs, and forwarder source.
++This archive contains the PX360 and Xenia Canary worktrees used for the PX360 3.2.3 executable, the modified Mesa files, original LSFG compute shaders, vendored frame-generation code, upstream shader generation inputs, and forwarder source.
+ 
+-The v3.2.2 package was built in the prepared environment. Its executable SHA-256 is:
+-    1d60c579643b3173fc6a5da58b309883ebc9eb8efedd9580bff0b2719bcbec85
++The v3.2.3 package was built in the prepared environment. Its executable SHA-256 is:
++    595daeb5175934812fee7ce25c896cf060dc4c20654eb3b6e2f4ee518ff42d8d
+ 
+ SOURCE-DEPENDENCIES.json records exact source revisions and the hash of the static RADV library actually linked. RELEASE.json in the application package lists an earlier Xenia upstream checkpoint. The build used the local merge and additional working-tree changes recorded in this snapshot.
+ 
+diff --git a/SOURCE-DEPENDENCIES.json b/SOURCE-DEPENDENCIES.json
+index b5abc7b..fcaa641 100644
+--- a/SOURCE-DEPENDENCIES.json
++++ b/SOURCE-DEPENDENCIES.json
+@@ -1,5 +1,5 @@
+ {
+-  "executable_sha256": "610111526dfd1d426b6b98b03482e57b5c69fa21b4f1d952c6a33dfdf634bbfe",
++  "executable_sha256": "595daeb5175934812fee7ce25c896cf060dc4c20654eb3b6e2f4ee518ff42d8d",
+   "px360_tree_parent": "0a178708ea2138413eea60eb7625496457455137",
+   "xenia_tree_parent": "a20bfae6ac05f46fb82455ce5981caf40501700c",
+   "xenia_submodules": [
+diff --git a/VERSION b/VERSION
+index be94e6f..b347b11 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-3.2.2
++3.2.3
+diff --git a/include/xbox360ps5/gpu_diagnostics.hpp b/include/xbox360ps5/gpu_diagnostics.hpp
+index 446e5fd..eff1034 100644
+--- a/include/xbox360ps5/gpu_diagnostics.hpp
++++ b/include/xbox360ps5/gpu_diagnostics.hpp
+@@ -66,6 +66,7 @@ inline std::atomic<uint64_t> unwatched_hash_ns{0};
+ // can safely skip redundant EnablePhysicalMemoryAccessCallbacks calls.
+ inline std::atomic<uint64_t> physical_alloc_fixed_epoch{0};
+ // PS5X360 v1.7.2-canary: dynamic unwatched CPU-written texture & fault-source telemetry.
++inline std::atomic<bool> reuse_neighbor_uploads{false};
+ inline std::atomic<uint64_t> dyn_tex_promotions{0};
+ inline std::atomic<uint64_t> dyn_tex_demotions{0};
+ inline std::atomic<uint64_t> dyn_tex_skips{0};
+@@ -125,16 +126,6 @@ inline bool RangeBitsAllSet(const uint64_t* words, uint32_t first, uint32_t last
+   }
+   return true;
+ }
+-inline bool RangeBitsAnySet(const uint64_t* words, uint32_t first, uint32_t last) {
+-  const uint32_t block_first = first >> 6, block_last = last >> 6;
+-  for (uint32_t block = block_first; block <= block_last; ++block) {
+-    uint64_t need = UINT64_MAX;
+-    if (block == block_first) need &= ~((uint64_t(1) << (first & 63)) - 1);
+-    if (block == block_last && (last & 63) != 63) need &= (uint64_t(1) << ((last & 63) + 1)) - 1;
+-    if ((__atomic_load_n(&words[block], __ATOMIC_ACQUIRE) & need) != 0) return true;
+-  }
+-  return false;
+-}
+ struct Reading { uint64_t calls = 0, nanoseconds = 0, worst = 0, errors = 0; };
+ struct Counter {
+   std::atomic<uint64_t> calls{0}, nanoseconds{0}, worst{0}, errors{0};
+diff --git a/include/xbox360ps5/i18n.hpp b/include/xbox360ps5/i18n.hpp
+index 69eebdf..183dee5 100644
+--- a/include/xbox360ps5/i18n.hpp
++++ b/include/xbox360ps5/i18n.hpp
+@@ -17,6 +17,9 @@ inline int ConsoleGameLanguage(int ps5) {
+   }
+ }
+ inline int SupportedUiLanguage(int id) { return id == 9 || id == 5 ? id : 1; }
++inline constexpr char kTuningAdvice[] =
++    "Os ajustes finos podem aumentar ou reduzir o FPS e corrigir ou causar falhas visuais. "
++    "Mude uma opção de cada vez em cada jogo.";
+ inline const char* Tr(const char* key) {
+   struct Entry { const char* pt; const char* en; const char* es; };
+   static constexpr Entry entries[] = {
+@@ -171,6 +174,9 @@ inline const char* Tr(const char* key) {
+     {"Vídeo", "Video", "Vídeo"},
+     {"Filtro de imagem (Simples, CAS, FSR), nitidez, filtro anisotrópico, resolução do console emulado e VSync.", "Image filter (Plain, CAS, FSR), sharpness, anisotropic filtering, the emulated console's resolution and VSync.", "Filtro de imagen (Simple, CAS, FSR), nitidez, filtro anisotrópico, resolución de la consola emulada y VSync."},
+     {"Ajustes finos", "Tuning", "Ajuste fino"},
++    {kTuningAdvice,
++     "Tuning can raise or lower FPS and fix or cause visual glitches. Change one setting at a time for each game.",
++     "El ajuste fino puede subir o bajar los FPS y corregir o causar fallos visuales. Cambia una opción a la vez en cada juego."},
+     {"Opções que trocam precisão por velocidade: memória de vídeo, consultas de visibilidade, leituras de imagem, shaders em segundo plano e testes.", "Options that trade accuracy for speed: video memory, visibility queries, image readbacks, background shaders and tests.", "Opciones que cambian precisión por velocidad: memoria de vídeo, consultas de visibilidad, lecturas de imagen, shaders en segundo plano y pruebas."},
+     {"Áudio", "Audio", "Audio"},
+     {"Som, volume dos jogos e sons da interface.", "Sound, game volume and interface sounds.", "Sonido, volumen de los juegos y sonidos de la interfaz."},
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+index 47986bb..21ecc73 100644
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -159,6 +159,7 @@ struct Option {
+   std::vector<const char*> choices;  // The value is the index.
+ };
+ const std::vector<Option>& Options();
++inline constexpr int kTuningCategory = 1;
+ inline constexpr const char* kOptionCategories[] = {"Vídeo", "Ajustes finos", "Áudio", "Controles", "Sistema"};
+ // What one game changes: option key to value, in game-settings/<TITLE ID>.txt.
+ using GameOverrides = std::map<std::string, int>;
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index c400fcb..4ae18fc 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -644,7 +644,14 @@ class Guide final : public xe::ui::ImGuiDialog {
+     const int cur_row = rows ? std::clamp(state_.row, 0, rows - 1) : 0;
+     const int first_row = std::clamp(cur_row - kGuideRows / 2, 0, std::max(0, rows - kGuideRows));
+     const int last_row = std::min(rows, first_row + kGuideRows);
+-    const float list_top = py + 134 * scale;
++    const bool tuning = state_.page == xbox360ps5::kTuningCategory + 1;
++    if (tuning) {
++      list->AddText(small, 19 * scale,
++                    ImVec2(cx + 12 * scale, py + 130 * scale),
++                    rgba(245, 178, 52), Tr(xbox360ps5::kTuningAdvice),
++                    nullptr, cw - 24 * scale);
++    }
++    const float list_top = py + (tuning ? 181 : 134) * scale;
+     const float row_step = 58 * scale;
+     const float row_h = 50 * scale;
+     const float list_w = rows > kGuideRows ? cw - 16 * scale : cw;
+@@ -2521,6 +2528,10 @@ int main(int argc, char** argv) {
+           restart = true;
+           break;
+         }
++        // Limit the extra CPU snapshot cache to the two titles under test.
++        xbox360ps5::gpu_diag::reuse_neighbor_uploads.store(
++            settings_title == "454107DC" || settings_title == "53450813",
++            std::memory_order_relaxed);
+         apply_game_settings();
+         emulator.kernel_state()->content_manager()->SetMarketplaceRoot(
+             global.dlc_install_path.empty() ? std::filesystem::path{} :
+@@ -2602,6 +2613,7 @@ int main(int argc, char** argv) {
+         XELOGI("GAME LAUNCH {:08X}", status);
+         XELOGW("Game: '{}' title {:08X}, launch status {:08X}", emulator.title_name(), emulator.title_id(), status);
+         XELOGW("Graphics: emulated VSync {}", xbox360ps5::EffectiveVsync(settings.vsync) ? "on" : "off");
++        XELOGW("Graphics: stable unwatched textures checked per frame or resolve");
+         XELOGW("Settings: {} of this game's own ({}); not at the recommended value: {}", overrides.size(),
+                settings_title.empty() ? "title not identified yet" : settings_title, ChangedOptions(settings));
+         {
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index cdd37a6..c755c84 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -422,9 +422,11 @@ GameOverrides GamePreset(const std::string& title_id) {
+       {"5454082B", {{"fast_locks", 1}, {"memory_boost", 1}, {"depth_precision", 1}, {"auto_readback", 0}}},
+       // Left 4 Dead 2: released memory, full readback for glyphs, fast-alt occlusion.
+       {"454108D4", {{"released_memory", 1}, {"readback", 2}, {"occlusion", 2}}},
+-      // Tekken Tag Tournament 2 & Tekken 6: Namco engine accesses page 0 at boot;
+-      // keep 60 Hz fighting timing. (TTT2 merges readback=2 from assets/presets.txt.)
+-      {"4E4D0859", {{"zero_page", 1}, {"fast_dot", 0}, {"video_clock", 0}, {"fast_locks", 1}, {"memory_boost", 1}, {"readback", 1}}},
++      // Tag 2 benefits from Full readback for character textures. Use
++      // write tracking for dynamic buffers to avoid repeated hashing in fights.
++      {"4E4D0859", {{"zero_page", 1}, {"fast_dot", 0}, {"video_clock", 0},
++                     {"fast_locks", 1}, {"memory_boost", 1}, {"readback", 2},
++                     {"dynamic_buffers", 0}}},
+       {"4E4D07FC", {{"zero_page", 1}, {"video_clock", 0}}},
+       // Sonic & SEGA All-Stars Racing / Transformed: prevent skeletal vertex explosions.
+       {"53450815", {{"fast_dot", 0}, {"dynamic_buffers", 0}}},
+@@ -486,7 +488,7 @@ GameOverrides GamePreset(const std::string& title_id) {
+       // --- Racing & Sports ---
+       // Blur (merges readback=1), Burnout Revenge, DiRT Showdown, Juiced 2, MX vs. ATV Untamed.
+       {"41560845", {{"fast_locks", 1}, {"memory_boost", 1}, {"video_clock", 0}}},
+-      {"454107DC", {{"fast_locks", 1}, {"memory_boost", 1}, {"video_clock", 0}, {"gpu_core_pin", 1}}},
++      {"454107DC", {{"fast_locks", 1}, {"memory_boost", 1}, {"video_clock", 0}, {"gpu_core_pin", 1}, {"memory_window", 1}}},
+       {"434D0845", {{"fast_locks", 1}, {"memory_boost", 1}, {"video_clock", 0}, {"gpu_core_pin", 1}, {"auto_readback", 0}}},
+       {"545107D5", {{"fast_locks", 1}, {"memory_boost", 1}, {"video_clock", 0}}},
+       {"545107DE", {{"fast_locks", 1}, {"memory_boost", 1}, {"video_clock", 0}}},
+@@ -3181,12 +3183,15 @@ void Launcher::DrawGameOptions(Canvas& c, float x) {
+   }
+ 
+   // Direct option cards with < Value > pills and source indicator dots.
+-  const int rows = int(game_rows_.size()), shown = 7;
++  const bool tuning = game_categories_[size_t(game_category_)] == kTuningCategory;
++  const float list_y = tuning ? 430.0f : 376.0f;
++  if (tuning) c.Wrapped(Tr(kTuningAdvice), cx + 12, 374, 18, kWarning, cw - 24);
++  const int rows = int(game_rows_.size()), shown = tuning ? 6 : 7;
+   const int first = std::clamp(game_option_row_ - shown / 2, 0, std::max(0, rows - shown));
+   const float list_w = rows > shown ? cw - 14.0f : cw;
+   for (int n = first; n < rows && n < first + shown; ++n) {
+     const Option& option = options[size_t(game_rows_[size_t(n)])];
+-    const float y = 376.0f + (n - first) * 54.0f;
++    const float y = list_y + (n - first) * 54.0f;
+     const bool focused = (n == game_option_row_);
+     const auto found = overrides_.find(option.key);
+     const auto recommended = preset.find(option.key);
+@@ -3210,7 +3215,7 @@ void Launcher::DrawGameOptions(Canvas& c, float x) {
+            focused ? kText : own ? kWarning : preset_here ? kAccent : kMuted, 1.0f, 1, pill_w - 12);
+   }
+   if (rows > shown) {
+-    const float track_y = 376.0f, track_h = shown * 54.0f - 6.0f;
++    const float track_y = list_y, track_h = shown * 54.0f - 6.0f;
+     c.Fill(cx + cw - 6, track_y, 5, track_h, kWhite, 0.10f, 3);
+     const float thumb_h = std::max(28.0f, track_h * (float(shown) / float(rows)));
+     const float thumb_y = track_y + (track_h - thumb_h) * (float(first) / float(std::max(1, rows - shown)));
+@@ -3338,7 +3343,10 @@ void Launcher::DrawOptionsSheet(Canvas& c) {
+   const auto& options = Options();
+   const int rows = int(category_rows_.size());
+   if (!rows) return;
+-  const int shown = 9;
++  const bool tuning = category_ == kTuningCategory;
++  if (tuning) c.Wrapped(Tr(kTuningAdvice), x + 56, 140, 18, kWarning, 750);
++  const int shown = tuning ? 8 : 9;
++  const float list_y = tuning ? 204.0f : 156.0f;
+   const int first = std::clamp(option_row_ - shown / 2, 0, std::max(0, rows - shown));
+   if (rows > shown) {
+     char position[32];
+@@ -3347,7 +3355,7 @@ void Launcher::DrawOptionsSheet(Canvas& c) {
+   }
+   for (int n = first; n < rows && n < first + shown; ++n) {
+     const Option& option = options[size_t(category_rows_[size_t(n)])];
+-    const float y = 156 + (n - first) * 48.0f;
++    const float y = list_y + (n - first) * 48.0f;
+     const bool focused = n == option_row_;
+     c.Fill(x + 40, y, 780, 44, focused ? kSurfaceHigh : kSurface, focused ? 1.0f : 0.6f, 10);
+     if (focused) c.Edge(x + 40, y, 780, 44, kAccent, 0.9f, 10, 2.0f);
+@@ -3514,12 +3522,18 @@ void Launcher::DrawSettingsSheet(Canvas& c) {
+     const auto& options = Options();
+     const int rows = int(category_rows_.size());
+     if (!rows) return;
+-    const int shown = 9;
++    const bool tuning = category_ == kTuningCategory;
++    if (tuning) {
++      c.Wrapped(Tr(kTuningAdvice), content_x + 12, 145, 19, kWarning,
++                content_w - 24);
++    }
++    const int shown = tuning ? 8 : 9;
++    const float list_y = tuning ? 202.0f : 148.0f;
+     const int first = std::clamp(option_row_ - shown / 2, 0, std::max(0, rows - shown));
+     const float list_w = rows > shown ? content_w - 18.0f : content_w;
+     for (int n = first; n < rows && n < first + shown; ++n) {
+       const Option& opt = options[size_t(category_rows_[size_t(n)])];
+-      const float y = 148.0f + (n - first) * 54.0f;
++      const float y = list_y + (n - first) * 54.0f;
+       const bool focused = (n == option_row_);
+       const int value = settings_.*opt.field;
+       const bool custom = (value != opt.recommended);
+@@ -3539,7 +3553,7 @@ void Launcher::DrawSettingsSheet(Canvas& c) {
+     // Scrollbar when more than 9 rows.
+     if (rows > shown) {
+       const float track_x = content_x + content_w - 8.0f;
+-      const float track_y = 148.0f;
++      const float track_y = list_y;
+       const float track_h = shown * 54.0f - 6.0f;
+       c.Fill(track_x, track_y, 6, track_h, kSurface, 0.7f, 3);
+       const float thumb_h = std::max(36.0f, track_h * float(shown) / float(rows));
